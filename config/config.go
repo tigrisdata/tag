@@ -27,6 +27,10 @@ const (
 	// worst case stays well within typical container memory limits.
 	DefaultServerMaxInflightRequests = 1024
 
+	// DefaultServerMaxUpstreamReads is the default ceiling on concurrent tiered-mode
+	// upstream-tier body forwards, a quarter of the default admission limit.
+	DefaultServerMaxUpstreamReads = 256
+
 	// DefaultUpstreamEndpoint is the default Tigris S3 endpoint.
 	DefaultUpstreamEndpoint = "https://t3.storage.dev"
 
@@ -157,6 +161,11 @@ type ServerConfig struct {
 	// unbounded goroutine/thread/memory growth. 0 or unset uses
 	// DefaultServerMaxInflightRequests; a negative value disables the limit.
 	MaxInflightRequests int `yaml:"max_inflight_requests"`
+	// MaxUpstreamReads bounds concurrent tiered-mode GETs forwarded to upstream for
+	// upstream-tier objects, so a burst of slow large-object relays cannot hold every
+	// admission slot. Excess is shed with 503 SlowDown. Tiered mode only. 0 or unset
+	// uses DefaultServerMaxUpstreamReads; a negative value disables the limit.
+	MaxUpstreamReads int `yaml:"max_upstream_reads"`
 }
 
 // TLSEnabled returns whether TLS is configured.
@@ -501,6 +510,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Server.MaxInflightRequests == 0 {
 		cfg.Server.MaxInflightRequests = DefaultServerMaxInflightRequests
 	}
+	if cfg.Server.MaxUpstreamReads == 0 {
+		cfg.Server.MaxUpstreamReads = DefaultServerMaxUpstreamReads
+	}
 	// PprofEnabled defaults to false (disabled for security)
 	// Use TAG_PPROF_ENABLED=true to enable
 
@@ -821,6 +833,14 @@ func applyEnvOverrides(cfg *Config) {
 	if val := os.Getenv("TAG_MAX_INFLIGHT_REQUESTS"); val != "" {
 		if n, err := strconv.Atoi(val); err == nil && n != 0 {
 			cfg.Server.MaxInflightRequests = n
+		}
+	}
+
+	// Override the tiered upstream-read limit from environment (0/unset = default,
+	// negative = disabled, matching the yaml field).
+	if val := os.Getenv("TAG_MAX_UPSTREAM_READS"); val != "" {
+		if n, err := strconv.Atoi(val); err == nil && n != 0 {
+			cfg.Server.MaxUpstreamReads = n
 		}
 	}
 

@@ -123,6 +123,24 @@ func (s *Service) handleTieredObject(w http.ResponseWriter, r *http.Request) err
 		if r.Method == http.MethodGet && originlessPlainObject(r) {
 			s.maybeRetierOnRead(bucket, key, accessKey, secretKey, meta, metaVersion)
 		}
+		// The body relay holds its admission slot for the whole transfer, so cap
+		// how many run at once: past the cap, shed fast rather than let large
+		// relays pin every slot and starve local-tier reads.
+		if r.Method == http.MethodGet && s.upstreamReadSlots != nil {
+			select {
+			case s.upstreamReadSlots <- struct{}{}:
+				metrics.TieredUpstreamReadsInflight.Inc()
+				defer func() {
+					<-s.upstreamReadSlots
+					metrics.TieredUpstreamReadsInflight.Dec()
+				}()
+			default:
+				metrics.TieredUpstreamReadShed.Inc()
+				s3err.WriteError(w, r, s3err.ErrSlowDown)
+				metrics.RecordRequest(operation, "shed", metrics.SourceUpstream, time.Since(start).Seconds())
+				return nil
+			}
+		}
 		// The mode's principal body traffic — record it (upstream-sourced),
 		// or a forward-heavy tiered node reads as ~100% local.
 		ferr := s.forwarder.Forward(ctx, w, r)

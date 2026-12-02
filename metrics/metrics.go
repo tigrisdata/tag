@@ -154,6 +154,24 @@ var (
 		},
 	)
 
+	// TieredUpstreamReadShed counts tiered-mode upstream-tier GETs shed with 503
+	// SlowDown because the server.max_upstream_reads limit was saturated.
+	TieredUpstreamReadShed = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "tag_tiered_upstream_read_shed_total",
+			Help: "Tiered-mode upstream-tier GETs shed with 503 SlowDown due to the upstream-read limit",
+		},
+	)
+
+	// TieredUpstreamReadsInflight is the number of tiered-mode upstream-tier GETs
+	// currently being relayed from upstream.
+	TieredUpstreamReadsInflight = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "tag_tiered_upstream_reads_inflight",
+			Help: "Tiered-mode upstream-tier GETs currently relayed from upstream",
+		},
+	)
+
 	// CachePopulateSkipped counts cache-populate operations skipped because the
 	// concurrent-cache-write limit was saturated (the object is still served from
 	// upstream, just not cached). Labeled by source so warm-on-write starvation is
