@@ -161,8 +161,8 @@ type ServerConfig struct {
 	// unbounded goroutine/thread/memory growth. 0 or unset uses
 	// DefaultServerMaxInflightRequests; a negative value disables the limit.
 	MaxInflightRequests int `yaml:"max_inflight_requests"`
-	// MaxUpstreamReads bounds concurrent tiered-mode GETs forwarded to upstream for
-	// upstream-tier objects, so a burst of slow large-object relays cannot hold every
+	// MaxUpstreamReads bounds concurrent tiered-mode GETs whose body is relayed from
+	// upstream (upstream-tier objects and unvalidated requests), so a burst of slow large-object relays cannot hold every
 	// admission slot. Excess is shed with 503 SlowDown. Tiered mode only. 0 or unset
 	// uses DefaultServerMaxUpstreamReads; a negative value disables the limit.
 	MaxUpstreamReads int `yaml:"max_upstream_reads"`

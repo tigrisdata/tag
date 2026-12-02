@@ -343,7 +343,7 @@ Controls the HTTP server settings.
 | `tls_cert_file`         | string | `""`        | Path to TLS certificate file (PEM)                                                                                                                                    |
 | `tls_key_file`          | string | `""`        | Path to TLS private key file (PEM)                                                                                                                                    |
 | `max_inflight_requests` | int    | `1024`      | Max concurrently-served S3 requests before shedding with 503 SlowDown (`0`/unset = default, negative = disabled). `/health`, `/metrics`, `/debug/pprof/*` are exempt. |
-| `max_upstream_reads` | int | `256` | Tiered mode: max concurrent GETs relayed from upstream for upstream-tier objects; excess is shed with 503 SlowDown so large relays cannot hold every in-flight slot (`0`/unset = default, negative = disabled). Metrics: `tag_tiered_upstream_reads_inflight`, `tag_tiered_upstream_read_shed_total`. |
+| `max_upstream_reads` | int | `256` | Tiered mode: max concurrent GETs whose body is relayed from upstream (upstream-tier objects and unvalidated requests); excess is shed with 503 SlowDown so large relays cannot hold every in-flight slot (`0`/unset = default, negative = disabled). Metrics: `tag_tiered_upstream_reads_inflight`, `tag_tiered_upstream_read_shed_total`. |
 
 ### Upstream
 
