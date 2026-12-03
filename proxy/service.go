@@ -132,6 +132,11 @@ type Service struct {
 	// parquetFooterPrefetchSlots bounds read-triggered scans before they create a
 	// goroutine or marker. Write-triggered warms retain their separate admission path.
 	parquetFooterPrefetchSlots chan struct{}
+	// upstreamReadSlots bounds tiered-mode upstream-tier GET forwards, carving
+	// them out of the ingress admission limit: each holds its slot for the whole
+	// relayed body, so without a sub-limit a burst of large-object reads can pin
+	// every admission slot and starve local-tier reads. nil = unlimited.
+	upstreamReadSlots chan struct{}
 }
 
 // setActiveBroadcasts includes private late-GET broadcasts alongside the manager's keyed broadcasts.
@@ -234,6 +239,9 @@ func NewService(forwarder RequestForwarder, cache *cache.Cache, cfg *config.Conf
 	// Allocated only when the feature that uses it is on.
 	if cfg.Cache.ParquetOptimization {
 		svc.recentFooterWork = expirable.NewLRU[string, struct{}](maxFooterWorkTracking, nil, footerWorkCooldown)
+	}
+	if cfg.IsTiered() && cfg.Server.MaxUpstreamReads > 0 {
+		svc.upstreamReadSlots = make(chan struct{}, cfg.Server.MaxUpstreamReads)
 	}
 	if cfg.IsTiered() {
 		svc.retierRecentMismatch = expirable.NewLRU[string, struct{}](maxRetierMismatchTracking, nil, retierMismatchCooldown)
