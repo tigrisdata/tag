@@ -19,9 +19,9 @@ const (
 	proxyVectorTimestamp = int64(1796212800)
 	proxyVectorDate      = "20261202"
 	proxyVectorCanonical = "cache.customer.com\n1796212800\nGET\n/bucket/object.jpg"
-	proxyVectorKDate     = "2e4183f774b6f60802508e5ea32f9b23ae930b1acdcb712b4403a1c73ee801a7"
-	proxyVectorSignature = "v2=1f5fac17925f12face742ee5b61421621a0f78accc670220b0f91a22b208450a"
-	proxyVectorWrapKey   = "93fb3c165d0ade8412ebe36c655670ebfb2a8a881f29019fb52b43ac6f266f20"
+	proxyVectorSignKey   = "e8a209ddcf5327e711365ab8f2f977fff0a0c422e08895fd5e27917301ae904a"
+	proxyVectorSignature = "v2=2b036df576cb9ded1d52a3c7a8160a3a81889d6943d28d4afd282cf0372279fb"
+	proxyVectorWrapKey   = "72a32ad99662ecb70fe22741995bf1342f683e393236cffad1d837d3b56711e9"
 )
 
 func sealForTest(t *testing.T, wrapKey []byte, accessKey string, entries []SigningKeyEntry) string {
@@ -50,8 +50,16 @@ func sealForTest(t *testing.T, wrapKey []byte, accessKey string, entries []Signi
 	return base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, payload, []byte(accessKey)))
 }
 
+func ladderKeyForTest(secret, date, service string) []byte {
+	kDate := hmacSHA256([]byte("AWS4"+secret), []byte(date))
+	kRegion := hmacSHA256(kDate, []byte("auto"))
+	kService := hmacSHA256(kRegion, []byte(service))
+
+	return hmacSHA256(kService, []byte("aws4_request"))
+}
+
 func wrapKeyV2ForTest(secret, date string) []byte {
-	return hmacSHA256(hmacSHA256([]byte("AWS4"+secret), []byte(date)), []byte(proxyWrapKeyLabel))
+	return ladderKeyForTest(secret, date, "tigris-proxy-wrap")
 }
 
 func TestProxyProtocolV2Vector(t *testing.T) {
@@ -59,8 +67,8 @@ func TestProxyProtocolV2Vector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("deriveProxyDateKey() error = %v", err)
 	}
-	if got := hex.EncodeToString(key.kDate); got != proxyVectorKDate {
-		t.Errorf("kDate = %s, want %s", got, proxyVectorKDate)
+	if got := hex.EncodeToString(key.signKey); got != proxyVectorSignKey {
+		t.Errorf("sign key = %s, want %s", got, proxyVectorSignKey)
 	}
 
 	signer := NewProxySignerWithProtocol("tid_proxy", proxyVectorSecret, ProxyProtocolV2)
@@ -108,8 +116,7 @@ func TestComputeProxyHeadersV2(t *testing.T) {
 		t.Fatalf("proxyDateOf() error = %v", err)
 	}
 	canonical := fmt.Sprintf("%s\n%s\n%s\n%s", "cache.customer.com", headers.ProxyTimestamp, "GET", "/bucket/object.jpg")
-	kDate := hmacSHA256([]byte("AWS4"+secret), []byte(date))
-	want := "v2=" + hex.EncodeToString(hmacSHA256(kDate, []byte(canonical)))
+	want := "v2=" + hex.EncodeToString(hmacSHA256(ladderKeyForTest(secret, date, "tigris-proxy-sign"), []byte(canonical)))
 
 	if headers.ProxySignature != want {
 		t.Errorf("ProxySignature = %q, want %q", headers.ProxySignature, want)
@@ -183,8 +190,8 @@ func TestProxyDateKeysKeepsAFewDates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("forDate(%s) error = %v", date, err)
 		}
-		want := hmacSHA256([]byte("AWS4secret"), []byte(date))
-		if hex.EncodeToString(key.kDate) != hex.EncodeToString(want) {
+		want := ladderKeyForTest("secret", date, "tigris-proxy-sign")
+		if hex.EncodeToString(key.signKey) != hex.EncodeToString(want) {
 			t.Errorf("forDate(%s) returned the key of another date", date)
 		}
 		if len(keys.keys) > maxProxyDateKeys {

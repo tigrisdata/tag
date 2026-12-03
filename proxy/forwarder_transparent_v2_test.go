@@ -31,7 +31,8 @@ func proxyV2TestEnvelope(t *testing.T, timestamp, accessKey string, plaintext []
 	}
 	date := time.Unix(seconds, 0).UTC().Format("20060102")
 	kDate := proxyV2TestHMAC([]byte("AWS4"+transparentResponseTestSecret), []byte(date))
-	block, err := aes.NewCipher(proxyV2TestHMAC(kDate, []byte("tigris-proxy-wrap")))
+	kService := proxyV2TestHMAC(proxyV2TestHMAC(kDate, []byte("auto")), []byte("tigris-proxy-wrap"))
+	block, err := aes.NewCipher(proxyV2TestHMAC(kService, []byte("aws4_request")))
 	if err != nil {
 		t.Fatal(err)
 	}

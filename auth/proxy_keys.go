@@ -15,7 +15,9 @@ const (
 	ProxyProtocolV2 = 2
 
 	proxySignatureV2Prefix = "v2="
-	proxyWrapKeyLabel      = "tigris-proxy-wrap"
+	proxyKeyRegion         = "auto"
+	proxySignService       = "tigris-proxy-sign"
+	proxyWrapService       = "tigris-proxy-wrap"
 	proxyDateLayout        = "20060102"
 	maxProxyDateKeys       = 3
 )
@@ -34,8 +36,8 @@ func proxyDateOf(timestamp string) (string, error) {
 }
 
 type proxyDateKey struct {
-	kDate []byte
-	gcm   cipher.AEAD
+	signKey []byte
+	gcm     cipher.AEAD
 }
 
 type proxyDateKeys struct {
@@ -73,7 +75,7 @@ func (k *proxyDateKeys) forDate(date string) (*proxyDateKey, error) {
 func deriveProxyDateKey(secret, date string) (*proxyDateKey, error) {
 	kDate := hmacSHA256([]byte("AWS4"+secret), []byte(date))
 
-	block, err := aes.NewCipher(hmacSHA256(kDate, []byte(proxyWrapKeyLabel)))
+	block, err := aes.NewCipher(proxyLadderKey(kDate, proxyWrapService))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create AES cipher: %w", err)
 	}
@@ -83,5 +85,12 @@ func deriveProxyDateKey(secret, date string) (*proxyDateKey, error) {
 		return nil, fmt.Errorf("failed to create GCM: %w", err)
 	}
 
-	return &proxyDateKey{kDate: kDate, gcm: gcm}, nil
+	return &proxyDateKey{signKey: proxyLadderKey(kDate, proxySignService), gcm: gcm}, nil
+}
+
+func proxyLadderKey(kDate []byte, service string) []byte {
+	kRegion := hmacSHA256(kDate, []byte(proxyKeyRegion))
+	kService := hmacSHA256(kRegion, []byte(service))
+
+	return hmacSHA256(kService, []byte(terminationString))
 }

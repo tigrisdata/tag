@@ -61,7 +61,7 @@ func (s *ProxySigner) ComputeProxyHeaders(forwardedHost, method, path string) *P
 func (s *ProxySigner) sign(now time.Time, canonicalString string) string {
 	if s.version == ProxyProtocolV2 {
 		if key, err := s.dateKeys.forDate(now.UTC().Format(proxyDateLayout)); err == nil {
-			return proxySignatureV2Prefix + hex.EncodeToString(hmacSHA256(key.kDate, []byte(canonicalString)))
+			return proxySignatureV2Prefix + hex.EncodeToString(hmacSHA256(key.signKey, []byte(canonicalString)))
 		}
 	}
 
