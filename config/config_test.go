@@ -1566,3 +1566,82 @@ func TestLoad_PopulateShedDiskRatioDefaultAndEnv(t *testing.T) {
 		t.Errorf("Cache.PopulateShedDiskRatio = %v, want -1 (disabled)", cfg.Cache.PopulateShedDiskRatio)
 	}
 }
+
+func TestProxyProtocolVersion(t *testing.T) {
+	load := func(t *testing.T, yaml string) (*Config, error) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+
+	t.Run("defaults to 1", func(t *testing.T) {
+		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Upstream.ProxyProtocol() != 1 {
+			t.Errorf("ProxyProtocol() = %d, want 1", cfg.Upstream.ProxyProtocol())
+		}
+	})
+
+	t.Run("2 from the file", func(t *testing.T) {
+		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 2\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Upstream.ProxyProtocol() != 2 {
+			t.Errorf("ProxyProtocol() = %d, want 2", cfg.Upstream.ProxyProtocol())
+		}
+	})
+
+	t.Run("2 from the environment", func(t *testing.T) {
+		t.Setenv("TAG_PROXY_PROTOCOL_VERSION", "2")
+		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Upstream.ProxyProtocol() != 2 {
+			t.Errorf("ProxyProtocol() = %d, want 2", cfg.Upstream.ProxyProtocol())
+		}
+	})
+
+	for name, yaml := range map[string]string{
+		"an unknown version": "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 3\n",
+		"a negative version": "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: -1\n",
+		"an explicit zero":   "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 0\n",
+	} {
+		t.Run(name+" is refused", func(t *testing.T) {
+			if _, err := load(t, yaml); err == nil {
+				t.Error("Load() accepted the version")
+			}
+		})
+	}
+
+	t.Run("zero from the environment is refused instead of overriding the file with 1", func(t *testing.T) {
+		t.Setenv("TAG_PROXY_PROTOCOL_VERSION", "0")
+		if _, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 2\n"); err == nil {
+			t.Error("Load() accepted the version")
+		}
+	})
+
+	t.Run("1 from the environment overrides 2 from the file", func(t *testing.T) {
+		t.Setenv("TAG_PROXY_PROTOCOL_VERSION", "1")
+		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 2\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Upstream.ProxyProtocol() != 1 {
+			t.Errorf("ProxyProtocol() = %d, want 1", cfg.Upstream.ProxyProtocol())
+		}
+	})
+
+	t.Run("a malformed environment value is refused", func(t *testing.T) {
+		t.Setenv("TAG_PROXY_PROTOCOL_VERSION", "two")
+		if _, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n"); err == nil {
+			t.Error("Load() accepted the version")
+		}
+	})
+}
