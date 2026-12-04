@@ -1611,6 +1611,7 @@ func TestProxyProtocolVersion(t *testing.T) {
 	for name, yaml := range map[string]string{
 		"an unknown version": "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 3\n",
 		"a negative version": "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: -1\n",
+		"an explicit zero":   "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 0\n",
 	} {
 		t.Run(name+" is refused", func(t *testing.T) {
 			if _, err := load(t, yaml); err == nil {
@@ -1618,6 +1619,24 @@ func TestProxyProtocolVersion(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("zero from the environment is refused instead of overriding the file with 1", func(t *testing.T) {
+		t.Setenv("TAG_PROXY_PROTOCOL_VERSION", "0")
+		if _, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 2\n"); err == nil {
+			t.Error("Load() accepted the version")
+		}
+	})
+
+	t.Run("1 from the environment overrides 2 from the file", func(t *testing.T) {
+		t.Setenv("TAG_PROXY_PROTOCOL_VERSION", "1")
+		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 2\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Upstream.ProxyProtocol() != 1 {
+			t.Errorf("ProxyProtocol() = %d, want 1", cfg.Upstream.ProxyProtocol())
+		}
+	})
 
 	t.Run("a malformed environment value is refused", func(t *testing.T) {
 		t.Setenv("TAG_PROXY_PROTOCOL_VERSION", "two")

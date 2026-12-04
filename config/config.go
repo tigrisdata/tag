@@ -222,14 +222,14 @@ type UpstreamConfig struct {
 	MaxIdleConnsPerHost int    `yaml:"max_idle_conns_per_host"` // HTTP connection pool size per host (default: 100)
 	TransparentProxy    *bool  `yaml:"transparent_proxy"`       // Forward client requests as-is with proxy headers (default: true when nil)
 
-	ProxyProtocolVersion int `yaml:"proxy_protocol_version"` // Transparent proxy protocol spoken to Tigris: 1 (default) or 2
+	ProxyProtocolVersion *int `yaml:"proxy_protocol_version"` // Transparent proxy protocol spoken to Tigris: 1 (default when nil) or 2
 }
 
 func (u *UpstreamConfig) ProxyProtocol() int {
-	if u.ProxyProtocolVersion == 0 {
+	if u.ProxyProtocolVersion == nil {
 		return 1
 	}
-	return u.ProxyProtocolVersion
+	return *u.ProxyProtocolVersion
 }
 
 // IsTransparentProxy returns whether transparent proxy mode is enabled.
@@ -687,11 +687,11 @@ func applyEnvOverrides(cfg *Config) {
 	}
 
 	if val := os.Getenv("TAG_PROXY_PROTOCOL_VERSION"); val != "" {
-		if version, err := strconv.Atoi(val); err == nil {
-			cfg.Upstream.ProxyProtocolVersion = version
-		} else {
-			cfg.Upstream.ProxyProtocolVersion = -1
+		version, err := strconv.Atoi(val)
+		if err != nil {
+			version = -1
 		}
+		cfg.Upstream.ProxyProtocolVersion = &version
 	}
 
 	// Disable cache from environment (explicit disable takes precedence)
@@ -895,7 +895,7 @@ func applyEnvOverrides(cfg *Config) {
 
 func validateProxyProtocol(version int) error {
 	switch version {
-	case 0, 1, 2:
+	case 1, 2:
 		return nil
 	default:
 		return fmt.Errorf("upstream.proxy_protocol_version must be 1 or 2, got %d", version)
@@ -913,7 +913,7 @@ func validate(cfg *Config) error {
 	if err := validateUpstreamEndpoint(cfg.Upstream.Endpoint, cfg.ResolvedMode() == ModeTransparent); err != nil {
 		return err
 	}
-	if err := validateProxyProtocol(cfg.Upstream.ProxyProtocolVersion); err != nil {
+	if err := validateProxyProtocol(cfg.Upstream.ProxyProtocol()); err != nil {
 		return err
 	}
 	if err := validateTLS(&cfg.Server); err != nil {
