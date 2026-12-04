@@ -2412,3 +2412,166 @@ func TestTieredPutOwnerRefusalAnswersSlowDown(t *testing.T) {
 		t.Fatalf("accepted PUT must be local-tier: found=%v err=%v meta=%+v", found, err, meta)
 	}
 }
+
+// Upstream-tier GET relays are capped by server.max_upstream_reads: past the cap
+// a GET is shed with 503 SlowDown without touching upstream, while marker HEADs
+// (answered locally) are unaffected, and a freed slot admits the next GET.
+func TestTieredUpstreamReadLimitSheds(t *testing.T) {
+	mock, forwards, _ := tieredMock()
+	healthy := mock.forwardFunc
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var block atomic.Bool
+	mock.forwardFunc = func(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
+		if r.Method == http.MethodGet && block.Load() {
+			entered <- struct{}{}
+			<-release
+		}
+		return healthy(ctx, w, r)
+	}
+
+	cfg := config.NewDefault()
+	cfg.Mode = config.ModeTiered
+	cfg.Cache.SetBlockCachingEnabled(false)
+	cfg.Cache.SizeThreshold = 8
+	cfg.Server.MaxUpstreamReads = 1
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(mock, cache.NewCacheWithClient(cacheclient.NewMemoryCache(), &cfg.Cache), cfg)
+
+	if w := tieredDo(t, svc, http.MethodPut, "/b/large", "sixteen byte body!", nil); w.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d", w.Code)
+	}
+
+	block.Store(true)
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		if err := svc.HandleGetObject(w, httptest.NewRequest(http.MethodGet, "/b/large", nil)); err != nil {
+			t.Errorf("first GET: %v", err)
+		}
+		first <- w
+	}()
+	<-entered // the first GET now holds the only upstream-read slot
+
+	before := forwards.Load()
+	w := tieredDo(t, svc, http.MethodGet, "/b/large", "", nil)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "SlowDown") {
+		t.Fatalf("saturated GET status = %d body %q, want 503 SlowDown", w.Code, w.Body.String())
+	}
+	if n := forwards.Load(); n != before {
+		t.Fatalf("shed GET reached upstream: forwards %d -> %d", before, n)
+	}
+	if w := tieredDo(t, svc, http.MethodHead, "/b/large", "", nil); w.Code != http.StatusOK {
+		t.Fatalf("HEAD under saturation = %d, want 200 from the marker", w.Code)
+	}
+
+	close(release)
+	if w := <-first; w.Code != http.StatusOK {
+		t.Fatalf("first GET status = %d", w.Code)
+	}
+	block.Store(false)
+	if w := tieredDo(t, svc, http.MethodGet, "/b/large", "", nil); w.Code != http.StatusOK {
+		t.Fatalf("GET after release = %d, want 200 (slot freed)", w.Code)
+	}
+}
+
+// newTieredLimitedService builds a tiered service with server.max_upstream_reads set.
+func newTieredLimitedService(t *testing.T, fwd RequestForwarder, threshold int64, limit int) (*Service, *cache.Cache) {
+	t.Helper()
+	cfg := config.NewDefault()
+	cfg.Mode = config.ModeTiered
+	cfg.Cache.SetBlockCachingEnabled(false)
+	cfg.Cache.SizeThreshold = threshold
+	cfg.Server.MaxUpstreamReads = limit
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c := cache.NewCacheWithClient(cacheclient.NewMemoryCache(), &cfg.Cache)
+	return NewService(fwd, c, cfg), c
+}
+
+// Unvalidated GETs relay a body from upstream too, so they share the cap.
+func TestTieredUpstreamReadLimitCoversUnvalidatedGets(t *testing.T) {
+	mock, forwards, _ := tieredMock()
+	svc, _ := newTieredLimitedService(t, mock, 1024, 1)
+	mock.validateFunc = func(r *http.Request) (AuthResult, string, string, error) {
+		return AuthNotValidated, "", "", nil
+	}
+	svc.upstreamReadSlots <- struct{}{} // saturate
+
+	w := tieredDo(t, svc, http.MethodGet, "/b/obj", "", nil)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated unvalidated GET = %d, want 503", w.Code)
+	}
+	if n := forwards.Load(); n != 0 {
+		t.Fatalf("shed unvalidated GET forwarded %d times", n)
+	}
+	<-svc.upstreamReadSlots
+	if w := tieredDo(t, svc, http.MethodGet, "/b/obj", "", nil); w.Code != http.StatusOK {
+		t.Fatalf("unvalidated GET with a free slot = %d, want 200", w.Code)
+	}
+}
+
+// A GET shed by the cap must not start a re-tier download for a small marker.
+func TestTieredUpstreamReadShedSkipsRetier(t *testing.T) {
+	mock, _, _ := tieredMock()
+	svc, c := newTieredLimitedService(t, mock, 1024, 1)
+	mock.validateFunc = func(r *http.Request) (AuthResult, string, string, error) {
+		return AuthNotValidated, "", "", nil
+	}
+	if w := tieredDo(t, svc, http.MethodPut, "/b/obj", "tiny", nil); w.Code != http.StatusOK {
+		t.Fatalf("cold-start PUT status = %d", w.Code)
+	}
+	if meta, found, _ := c.GetMeta(context.Background(), "b", "obj"); !found || meta == nil || !meta.BodyUpstream {
+		t.Fatal("cold-start PUT did not stamp an upstream-tier marker")
+	}
+	mock.validateFunc = nil
+	var fetches atomic.Int64
+	mock.doFullObjectFunc = func(ctx context.Context, bucket, key, accessKey, secretKey string) (*http.Response, error) {
+		fetches.Add(1)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Etag": {`"upstream-etag"`}}, ContentLength: 4, Body: io.NopCloser(strings.NewReader("tiny"))}, nil
+	}
+	svc.upstreamReadSlots <- struct{}{} // saturate
+
+	if w := tieredDo(t, svc, http.MethodGet, "/b/obj", "", nil); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated GET = %d, want 503", w.Code)
+	}
+	if svc.retierRunning("b", "obj") || fetches.Load() != 0 {
+		t.Fatalf("shed GET started a re-tier (running=%v fetches=%d)", svc.retierRunning("b", "obj"), fetches.Load())
+	}
+}
+
+// The in-flight gauge tracks relays even with the limit disabled.
+func TestTieredUpstreamReadsGaugeWithLimitDisabled(t *testing.T) {
+	mock, _, _ := tieredMock()
+	svc, _ := newTieredLimitedService(t, mock, 1024, -1)
+	base := testutil.ToFloat64(metrics.TieredUpstreamReadsInflight)
+	release, ok := svc.acquireUpstreamRead(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/b/k", nil), "GetObject", time.Now())
+	if !ok {
+		t.Fatal("acquire refused with the limit disabled")
+	}
+	if got := testutil.ToFloat64(metrics.TieredUpstreamReadsInflight); got != base+1 {
+		t.Fatalf("gauge during relay = %v, want %v", got, base+1)
+	}
+	release()
+	if got := testutil.ToFloat64(metrics.TieredUpstreamReadsInflight); got != base {
+		t.Fatalf("gauge after release = %v, want %v", got, base)
+	}
+}
+
+// A negative server.max_upstream_reads disables the limit.
+func TestTieredUpstreamReadLimitDisabled(t *testing.T) {
+	mock, _, _ := tieredMock()
+	cfg := config.NewDefault()
+	cfg.Mode = config.ModeTiered
+	cfg.Server.MaxUpstreamReads = -1
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(mock, cache.NewCacheWithClient(cacheclient.NewMemoryCache(), &cfg.Cache), cfg)
+	if svc.upstreamReadSlots != nil {
+		t.Fatal("upstreamReadSlots allocated with a negative limit")
+	}
+}

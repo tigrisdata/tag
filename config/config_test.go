@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -1374,6 +1375,43 @@ func TestLoad_NegativeEnvDisablesLimits(t *testing.T) {
 	}
 	if cfg.Cache.MaxConcurrentWrites != -1 {
 		t.Errorf("MaxConcurrentWrites = %d, want -1 (disabled)", cfg.Cache.MaxConcurrentWrites)
+	}
+}
+
+// TestMaxUpstreamReads_OverrideByEnv pins the 0/unset = default, negative =
+// disabled contract of TAG_MAX_UPSTREAM_READS, matching the yaml field.
+func TestMaxUpstreamReads_OverrideByEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml int
+		env  string
+		want int
+	}{
+		{"unset uses default", 0, "", DefaultServerMaxUpstreamReads},
+		{"positive overrides default", 0, "64", 64},
+		{"positive overrides yaml", 128, "32", 32},
+		{"negative disables", 0, "-1", -1},
+		{"zero keeps yaml", 128, "0", 128},
+		{"garbage keeps yaml", 128, "lots", 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpFile := filepath.Join(t.TempDir(), "config.yaml")
+			body := "cache:\n  enabled: true\n"
+			if tc.yaml != 0 {
+				body += fmt.Sprintf("server:\n  max_upstream_reads: %d\n", tc.yaml)
+			}
+			if err := os.WriteFile(tmpFile, []byte(body), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			t.Setenv("TAG_MAX_UPSTREAM_READS", tc.env)
+			cfg, err := Load(tmpFile)
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Server.MaxUpstreamReads != tc.want {
+				t.Errorf("MaxUpstreamReads = %d, want %d", cfg.Server.MaxUpstreamReads, tc.want)
+			}
+		})
 	}
 }
 

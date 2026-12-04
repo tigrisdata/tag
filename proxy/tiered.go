@@ -88,7 +88,15 @@ func (s *Service) handleTieredObject(w http.ResponseWriter, r *http.Request) err
 	if result != AuthValidated {
 		// Unvalidated requests forward to upstream (the auth authority) — an
 		// upstream-sourced response, recorded like every sibling path so the
-		// mode's traffic is visible in tag_requests_total.
+		// mode's traffic is visible in tag_requests_total. A GET relays a body
+		// like the upstream-tier forward, so it takes the same capped slot.
+		if r.Method == http.MethodGet {
+			release, ok := s.acquireUpstreamRead(w, r, operation, start)
+			if !ok {
+				return nil
+			}
+			defer release()
+		}
 		ferr := s.forwarder.Forward(ctx, w, r)
 		metrics.RecordRequest(operation, forwardStatus(ferr), metrics.SourceUpstream, time.Since(start).Seconds())
 		return ferr
@@ -113,6 +121,16 @@ func (s *Service) handleTieredObject(w http.ResponseWriter, r *http.Request) err
 			}
 			serveMetaHit(w, meta, operation, start)
 			return nil
+		}
+		// The body relay holds its admission slot for the whole transfer, so cap
+		// how many run at once. Checked BEFORE the re-tier below: a GET shed to
+		// relieve upstream must not launch a background download.
+		if r.Method == http.MethodGet {
+			release, ok := s.acquireUpstreamRead(w, r, operation, start)
+			if !ok {
+				return nil
+			}
+			defer release()
 		}
 		// The mode's one body forward. The forward itself never populates;
 		// a mis-tiered small object is healed by the background re-tier, which
@@ -142,6 +160,30 @@ func (s *Service) handleTieredObject(w http.ResponseWriter, r *http.Request) err
 		meta = nil
 	}
 	return s.serveOriginlessObject(w, r, operation, start, meta, metaVersion)
+}
+
+// acquireUpstreamRead claims a server.max_upstream_reads slot for a GET that
+// relays a body from upstream. When the limit is saturated it answers 503
+// SlowDown and returns ok=false; the caller must return without forwarding.
+// The in-flight gauge is maintained even with the limit disabled.
+func (s *Service) acquireUpstreamRead(w http.ResponseWriter, r *http.Request, operation string, start time.Time) (release func(), ok bool) {
+	if s.upstreamReadSlots != nil {
+		select {
+		case s.upstreamReadSlots <- struct{}{}:
+		default:
+			metrics.TieredUpstreamReadShed.Inc()
+			s3err.WriteError(w, r, s3err.ErrSlowDown)
+			metrics.RecordRequest(operation, "shed", metrics.SourceUpstream, time.Since(start).Seconds())
+			return nil, false
+		}
+	}
+	metrics.TieredUpstreamReadsInflight.Inc()
+	return func() {
+		metrics.TieredUpstreamReadsInflight.Dec()
+		if s.upstreamReadSlots != nil {
+			<-s.upstreamReadSlots
+		}
+	}, true
 }
 
 // handleTieredPut routes a PUT to its tier by declared size.

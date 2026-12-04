@@ -38,6 +38,7 @@ TAG can be configured via a YAML configuration file and/or environment variables
 | `TAG_CACHE_POPULATE_SHED_REJECT` | Answer a shed tiered PUT with 503 SlowDown instead of placing it upstream with a marker | `false` |
 | `TAG_CACHE_MAX_POPULATE_MEMORY`   | Aggregate memory budget (bytes) for all cache buffering — populate + block-serve staging (one honest total) | `2147483648` (2 GiB)     |
 | `TAG_MAX_INFLIGHT_REQUESTS`       | Max concurrently-served S3 requests before shedding with 503 SlowDown           | `1024`                   |
+| `TAG_MAX_UPSTREAM_READS`          | Tiered mode: max concurrent upstream-tier GET relays before shedding with 503 SlowDown | `256`                    |
 | `TAG_HTTP_PORT`                   | Port for the S3 API                                                             | `8080`                   |
 | `TAG_LOG_LEVEL`                   | Log level: `debug`, `info`, `warn`, `error`                                     | `info`                   |
 | `TAG_LOG_FORMAT`                  | Log format: `json` or `console`                                                 | `json`                   |
@@ -85,6 +86,9 @@ server:
   # Default: 1024 (0 or unset = default; negative = disabled)
   # Override with TAG_MAX_INFLIGHT_REQUESTS env var
   max_inflight_requests: 1024
+  # Tiered mode: cap on concurrent upstream-tier GET relays (part of the in-flight limit)
+  # Override with TAG_MAX_UPSTREAM_READS env var
+  max_upstream_reads: 256
 
   # Path to TLS certificate file (PEM format)
   # When both tls_cert_file and tls_key_file are set, TAG serves HTTPS
@@ -339,6 +343,7 @@ Controls the HTTP server settings.
 | `tls_cert_file`         | string | `""`        | Path to TLS certificate file (PEM)                                                                                                                                    |
 | `tls_key_file`          | string | `""`        | Path to TLS private key file (PEM)                                                                                                                                    |
 | `max_inflight_requests` | int    | `1024`      | Max concurrently-served S3 requests before shedding with 503 SlowDown (`0`/unset = default, negative = disabled). `/health`, `/metrics`, `/debug/pprof/*` are exempt. |
+| `max_upstream_reads` | int | `256` | Tiered mode: max concurrent GETs whose body is relayed from upstream (upstream-tier objects and unvalidated requests); excess is shed with 503 SlowDown so large relays cannot hold every in-flight slot (`0`/unset = default, negative = disabled). Metrics: `tag_tiered_upstream_reads_inflight`, `tag_tiered_upstream_read_shed_total`. |
 
 ### Upstream
 
