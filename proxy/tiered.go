@@ -219,7 +219,11 @@ func (s *Service) handleTieredPut(w http.ResponseWriter, r *http.Request) error 
 	// a legitimate placement) and let eviction catch up. Conditional writes are
 	// exempt: their precondition must be evaluated against the local copy, which
 	// upstream cannot see, so they take the local path whatever the budget.
-	localTier := result == AuthValidated && originlessPlainObject(r) && sized && declaredSize <= s.config.Cache.SizeThreshold
+	// The engine serves a local-tier write with no upstream auth check, so the
+	// caller's validation must cover the write itself: a read grant alone sends
+	// the PUT upstream, where Tigris authorizes it and TAG learns the grant.
+	localTier := result == AuthValidated && originlessPlainObject(r) && sized && declaredSize <= s.config.Cache.SizeThreshold &&
+		writeAuthorized(s.forwarder, r)
 	if localTier && !conditional && s.diskOverBudget() {
 		metrics.RecordCachePopulateDiskShed("tiered_put")
 		if s.config.Cache.PopulateShedReject {
@@ -900,7 +904,10 @@ func (s *Service) handleTieredDeleteLocal(w http.ResponseWriter, r *http.Request
 		metrics.RecordRequest("DeleteObject", "auth_error", metrics.SourceLocal, time.Since(start).Seconds())
 		return true, authErr
 	}
-	if result != AuthValidated || !originlessPlainObject(r) {
+	// A caller validated for reads alone forwards: upstream authorizes the
+	// DELETE (403 leaves the local copy intact), and on 204 the converge in
+	// HandleDeleteObject removes the local-tier copy this DELETE displaced.
+	if result != AuthValidated || !originlessPlainObject(r) || !writeAuthorized(s.forwarder, r) {
 		return false, nil
 	}
 

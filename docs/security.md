@@ -99,7 +99,7 @@ Client                     TAG                          Tigris
 
 **DerivedKeyStore** stores pre-derived SigV4 signing keys received from Tigris, indexed by `accessKey|date|region`. The 48-hour TTL covers today and yesterday to handle SigV4 clock skew tolerance.
 
-**AuthzCache** tracks per-bucket authorization decisions, indexed by `accessKey|bucket`. Authorization for one bucket does not grant access to others. Configurable via `TAG_AUTHZ_CACHE_TTL` (default: 10 minutes).
+**AuthzCache** tracks per-bucket authorization decisions, indexed by `accessKey|bucket`. Authorization for one bucket does not grant access to others. The read grant and the write grants (`PutObject`, `DeleteObject`) are recorded separately: a key that has read from a bucket is not thereby trusted to write to it. Configurable via `TAG_AUTHZ_CACHE_TTL` (default: 10 minutes).
 
 **KeyUnwrapper** decrypts the `X-Tigris-Proxy-Signing-Keys` response header using AES-256-GCM with `SHA256(proxy_secret_key)` as the encryption key. The client's access key is used as Additional Authenticated Data (AAD) to prevent ciphertext transplant attacks between access keys.
 
@@ -133,13 +133,16 @@ Request arrives at TAG
 
 ## Authorization Lifecycle
 
-Authorization decisions are cached per `(accessKey, bucket)` pair. TAG may learn signing keys from any successful response with the internal header. Those keys prove identity, not read permission. TAG grants bucket authorization only after a successful upstream `GetObject` or `HeadObject` response. Successful writes and other passthrough operations do not grant cached-read access.
+Authorization decisions are cached per `(accessKey, bucket)` pair. TAG may learn signing keys from any successful response with the internal header. Those keys prove identity, not read permission. TAG grants bucket read authorization only after a successful upstream `GetObject` or `HeadObject` response. Successful writes and other passthrough operations do not grant cached-read access.
 
-| Event                                              | Action                                    |
-| -------------------------------------------------- | ----------------------------------------- |
-| Upstream 2xx to client `GetObject` or `HeadObject` | `AuthzCache.Grant(accessKey, bucket)`     |
-| Tigris returns 403                                 | `AuthzCache.Revoke(accessKey, bucket)`    |
-| TTL expires (10 min default)                       | Entry removed, next request re-authorizes |
+Write authorization is recorded apart from the read grant, one grant per operation, after upstream accepts a plain object `PutObject` or `DeleteObject` from the key (no copy source, no subresource such as tagging or a multipart part). A read grant never authorizes a write: in tiered mode a `PutObject` or `DeleteObject` is served from the local tier, where nothing upstream checks it, only once the matching write grant exists. Until then the request forwards and Tigris authorizes it; a 403 there revokes every grant of the pair.
+
+| Event                                                   | Action                                                        |
+| ------------------------------------------------------- | ------------------------------------------------------------- |
+| Upstream 2xx to client `GetObject` or `HeadObject`      | `AuthzCache.Grant(accessKey, bucket)`                         |
+| Upstream 2xx to client plain `PutObject` / `DeleteObject` | `AuthzCache.GrantWrite(accessKey, bucket, operation)`       |
+| Tigris returns 403                                      | `AuthzCache.Revoke(accessKey, bucket)` (read and write grants) |
+| TTL expires (10 min default)                            | Entry removed, next request re-authorizes                     |
 
 Authorization is strictly per-bucket. A client may have access to some buckets but not others, and TAG enforces this at the cache level.
 

@@ -25,6 +25,28 @@ const (
 	AuthNotValidated
 )
 
+// WriteAuthorizer is implemented by a forwarder whose AuthValidated result
+// proves only what upstream has authorized for the caller so far. Tiered mode
+// consults it before it serves a write from the local tier, where nothing
+// upstream will authorize the request: a transparent-mode read grant is learned
+// from a GetObject or HeadObject and says nothing about PutObject or
+// DeleteObject. A forwarder that does not implement it (the signing forwarder,
+// whose local validation proves the caller holds TAG's own credentials) is
+// trusted for writes once it reports AuthValidated.
+type WriteAuthorizer interface {
+	// WriteAuthorized reports whether upstream has accepted the request's
+	// operation (a plain object PutObject or DeleteObject) from the caller's
+	// access key on the request's bucket within the authorization TTL. Only
+	// meaningful after ValidateAndGetCredentials returned AuthValidated.
+	WriteAuthorized(r *http.Request) bool
+}
+
+// writeAuthorized applies WriteAuthorizer where the forwarder offers it.
+func writeAuthorized(f RequestForwarder, r *http.Request) bool {
+	wa, ok := f.(WriteAuthorizer)
+	return !ok || wa.WriteAuthorized(r)
+}
+
 // RequestForwarder is the interface for forwarding requests to the upstream Tigris server.
 // Two implementations exist: signingForwarder (validate + re-sign) and
 // transparentForwarder (copy the header map, borrow unchanged values + proxy headers).

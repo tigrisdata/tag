@@ -47,6 +47,7 @@ func (f *transparentForwarder) initInterceptor() {
 func (f *transparentForwarder) interceptResponse(resp *http.Response, originalReq *http.Request) {
 	f.learnSigningKeys(resp, originalReq)
 	f.grantReadAuthorization(resp, originalReq)
+	f.grantWriteAuthorization(resp, originalReq)
 	f.handleAuthzRevocation(resp, originalReq)
 }
 
@@ -419,6 +420,74 @@ func (f *transparentForwarder) grantReadAuthorization(resp *http.Response, r *ht
 
 	f.authzCache.Grant(authInfo.AccessKey, bucket)
 	metrics.AuthzCacheSize.Set(float64(f.authzCache.Count()))
+}
+
+// writeOperationOf names the write grant a plain object request needs, or ""
+// for anything else: a copy, a subresource (tagging, acl, retention, a
+// multipart part), a bucket-level request. Those are other S3 actions, so an
+// upstream success on one of them proves nothing about PutObject or
+// DeleteObject, and Tigris must keep authorizing them itself.
+func writeOperationOf(r *http.Request) string {
+	if r == nil || r.URL == nil || !originlessPlainObject(r) {
+		return ""
+	}
+	if bucket, key := ParseBucketKey(r); bucket == "" || key == "" {
+		return ""
+	}
+	switch r.Method {
+	case http.MethodPut:
+		return auth.WritePutObject
+	case http.MethodDelete:
+		return auth.WriteDeleteObject
+	}
+	return ""
+}
+
+// grantWriteAuthorization records that upstream accepted a plain object
+// PutObject or DeleteObject from the client's key on the bucket. The read grant
+// is never touched: a key that may write is not thereby known to read, any
+// more than the reverse.
+func (f *transparentForwarder) grantWriteAuthorization(resp *http.Response, r *http.Request) {
+	if f.validator == nil || f.keyUnwrapper == nil || f.authzCache == nil ||
+		resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	operation := writeOperationOf(r)
+	if operation == "" {
+		return
+	}
+	authInfo, err := auth.ParseAuthInfo(r)
+	if err != nil {
+		return
+	}
+	bucket, _ := ParseBucketKey(r)
+	f.authzCache.GrantWrite(authInfo.AccessKey, bucket, operation)
+	metrics.AuthzCacheSize.Set(float64(f.authzCache.Count()))
+}
+
+// WriteAuthorized implements WriteAuthorizer: a locally validated write may be
+// served without upstream only once upstream has accepted the same operation
+// from this key on this bucket. Without local auth every request is validated
+// and trusted as before.
+func (f *transparentForwarder) WriteAuthorized(r *http.Request) bool {
+	if f.validator == nil || f.authzCache == nil {
+		return true
+	}
+	operation := writeOperationOf(r)
+	if operation == "" {
+		return false
+	}
+	authInfo, err := auth.ParseAuthInfo(r)
+	if err != nil {
+		return false
+	}
+	bucket, _ := ParseBucketKey(r)
+	if !f.authzCache.IsWriteAuthorized(authInfo.AccessKey, bucket, operation) {
+		metrics.RecordLocalAuthValidation("write_authz_missing")
+		log.Debug().Str("bucket", bucket).Str("operation", operation).Msg("Local auth: no write grant for bucket, forwarding")
+		return false
+	}
+	return true
 }
 
 // handleAuthzRevocation revokes authorization when Tigris returns 403.

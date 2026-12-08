@@ -92,3 +92,48 @@ func TestAuthzCache_RevokeNonexistent(t *testing.T) {
 	// Should not panic
 	cache.Revoke("AKID1", "nonexistent-bucket")
 }
+
+func TestAuthzCache_WriteGrantsAreSeparateFromRead(t *testing.T) {
+	cache := NewAuthzCache(10 * time.Minute)
+
+	cache.Grant("AKID1", "my-bucket")
+	if cache.IsWriteAuthorized("AKID1", "my-bucket", WritePutObject) || cache.IsWriteAuthorized("AKID1", "my-bucket", WriteDeleteObject) {
+		t.Error("a read grant must not authorize writes")
+	}
+
+	cache.GrantWrite("AKID1", "my-bucket", WritePutObject)
+	if !cache.IsWriteAuthorized("AKID1", "my-bucket", WritePutObject) {
+		t.Error("IsWriteAuthorized() should return true after GrantWrite")
+	}
+	if cache.IsWriteAuthorized("AKID1", "my-bucket", WriteDeleteObject) {
+		t.Error("a PutObject grant must not authorize DeleteObject")
+	}
+	if cache.IsWriteAuthorized("AKID1", "other-bucket", WritePutObject) || cache.IsWriteAuthorized("AKID2", "my-bucket", WritePutObject) {
+		t.Error("a write grant must not leak to another bucket or key")
+	}
+
+	cache.GrantWrite("AKID2", "my-bucket", WritePutObject)
+	if cache.IsAuthorized("AKID2", "my-bucket") {
+		t.Error("a write grant must not authorize reads")
+	}
+
+	cache.GrantWrite("AKID1", "my-bucket", "PutObjectTagging")
+	if cache.IsWriteAuthorized("AKID1", "my-bucket", "PutObjectTagging") {
+		t.Error("an unknown operation must never be granted")
+	}
+}
+
+func TestAuthzCache_RevokeDropsWriteGrants(t *testing.T) {
+	cache := NewAuthzCache(10 * time.Minute)
+
+	cache.Grant("AKID1", "my-bucket")
+	cache.GrantWrite("AKID1", "my-bucket", WritePutObject)
+	cache.GrantWrite("AKID1", "my-bucket", WriteDeleteObject)
+	cache.Revoke("AKID1", "my-bucket")
+
+	if cache.IsAuthorized("AKID1", "my-bucket") ||
+		cache.IsWriteAuthorized("AKID1", "my-bucket", WritePutObject) ||
+		cache.IsWriteAuthorized("AKID1", "my-bucket", WriteDeleteObject) {
+		t.Error("Revoke() must drop the read grant and every write grant")
+	}
+}

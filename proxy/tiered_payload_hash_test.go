@@ -141,6 +141,9 @@ func newTieredPayloadHashFixture(t *testing.T, flavor payloadHashTestFlavor) *ti
 		derivedKeys.Store(payloadHashTestAccessKey, date, payloadHashTestRegion, key)
 		authorization := auth.NewAuthzCache(auth.DefaultAuthzCacheTTL)
 		authorization.Grant(payloadHashTestAccessKey, payloadHashTestBucket)
+		// The fixture's key stands for one upstream has already accepted a
+		// PutObject from; the local tier needs that grant, not the read grant.
+		authorization.GrantWrite(payloadHashTestAccessKey, payloadHashTestBucket, auth.WritePutObject)
 		forwarder = NewForwarder(credentials, upstream.URL, payloadHashTestRegion, 10,
 			auth.NewProxySigner("tag-proxy-access-key", "tag-proxy-secret-key"),
 			&LocalAuthConfig{
