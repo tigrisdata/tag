@@ -213,8 +213,8 @@ func main() {
 		if accessKey == "" || secretKey == "" {
 			log.Fatal().Str("mode", cfg.ResolvedMode()).Msg("This mode requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")
 		}
-		proxySigner = auth.NewProxySigner(accessKey, secretKey)
-		log.Info().Str("mode", cfg.ResolvedMode()).Msg("Proxy mode enabled")
+		proxySigner = auth.NewProxySignerWithProtocol(accessKey, secretKey, cfg.Upstream.ProxyProtocol())
+		log.Info().Str("mode", cfg.ResolvedMode()).Int("proxy_protocol_version", proxySigner.ProtocolVersion()).Msg("Proxy mode enabled")
 	} else {
 		log.Info().Str("mode", cfg.ResolvedMode()).Str("endpoint", cfg.Upstream.Endpoint).Msg("Signing forwarding enabled")
 		if !config.IsTigrisEndpoint(cfg.Upstream.Endpoint) {
