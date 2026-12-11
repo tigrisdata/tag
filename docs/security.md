@@ -17,8 +17,8 @@ Clients sign requests with their own Tigris credentials. TAG forwards the reques
 
 The proxy signature covers the forwarded host, the timestamp, the method and the path. Which key signs it depends on `upstream.proxy_protocol_version`:
 
-- **1 (default)**: TAG's secret key, `hex(HMAC-SHA256(secret, canonical))`.
-- **2**: a SigV4 signing key of TAG's own access key for the UTC day of the timestamp, region `auto` and the service name `tigris-proxy-sign`, sent as `v2=` followed by `hex(HMAC-SHA256(signKey, canonical))`. The key that travels in the protocol is scoped to one day. Set 2 only for an endpoint that supports it: one that does not answers 403 to every proxied request.
+- **1**: TAG's secret key, `hex(HMAC-SHA256(secret, canonical))`.
+- **2 (default)**: a SigV4 signing key of TAG's own access key for the UTC day of the timestamp, region `auto` and the service name `tigris-proxy-sign`, sent as `v2=` followed by `hex(HMAC-SHA256(signKey, canonical))`. The key that travels in the protocol is scoped to one day. An endpoint that does not support 2 answers 403 to every proxied request; set 1 for such an endpoint.
 
 Tigris independently validates both the client's SigV4 signature and TAG's proxy signature. TAG's access key must belong to the same Tigris organization as the client's access key.
 
