@@ -15,6 +15,11 @@ Clients sign requests with their own Tigris credentials. TAG forwards the reques
 - `X-Tigris-Proxy-Timestamp` - Unix timestamp for the proxy signature
 - `X-Tigris-Proxy-Signature` - HMAC-SHA256 signature proving TAG's identity
 
+The proxy signature covers the forwarded host, the timestamp, the method and the path. Which key signs it depends on `upstream.proxy_protocol_version`:
+
+- **1**: TAG's secret key, `hex(HMAC-SHA256(secret, canonical))`.
+- **2 (default)**: a SigV4 signing key of TAG's own access key for the UTC day of the timestamp, region `auto` and the service name `tigris-proxy-sign`, sent as `v2=` followed by `hex(HMAC-SHA256(signKey, canonical))`. The key that travels in the protocol is scoped to one day. An endpoint that does not support 2 answers 403 to every proxied request; set 1 for such an endpoint.
+
 Tigris independently validates both the client's SigV4 signature and TAG's proxy signature. TAG's access key must belong to the same Tigris organization as the client's access key.
 
 ### Signing Mode
@@ -101,7 +106,7 @@ Client                     TAG                          Tigris
 
 **AuthzCache** tracks per-bucket authorization decisions, indexed by `accessKey|bucket`. Authorization for one bucket does not grant access to others. Configurable via `TAG_AUTHZ_CACHE_TTL` (default: 10 minutes).
 
-**KeyUnwrapper** decrypts the `X-Tigris-Proxy-Signing-Keys` response header using AES-256-GCM with `SHA256(proxy_secret_key)` as the encryption key. The client's access key is used as Additional Authenticated Data (AAD) to prevent ciphertext transplant attacks between access keys.
+**KeyUnwrapper** decrypts the `X-Tigris-Proxy-Signing-Keys` response header using AES-256-GCM with `SHA256(proxy_secret_key)` as the encryption key. With proxy protocol 2 the encryption key is the SigV4 signing key of TAG's access key for region `auto` and the service name `tigris-proxy-wrap`, for the day of the timestamp TAG sent on that request. The client's access key is used as Additional Authenticated Data (AAD) to prevent ciphertext transplant attacks between access keys.
 
 **RequestValidator** performs cryptographic SigV4 validation using stored signing keys. Uses constant-time comparison (HMAC-Equal) to prevent timing attacks. Enforces a 15-minute clock skew tolerance.
 

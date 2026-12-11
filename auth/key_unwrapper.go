@@ -25,7 +25,8 @@ type SigningKeyEntry struct {
 // response header. Keys are encrypted with AES-256-GCM using SHA256(proxy_secret_key)
 // as the encryption key and the client's access key as AAD.
 type KeyUnwrapper struct {
-	gcm cipher.AEAD
+	gcm      cipher.AEAD
+	dateKeys *proxyDateKeys
 }
 
 // NewKeyUnwrapper creates a new key unwrapper using the proxy secret key.
@@ -43,13 +44,31 @@ func NewKeyUnwrapper(proxySecretKey string) (*KeyUnwrapper, error) {
 		return nil, fmt.Errorf("failed to create GCM: %w", err)
 	}
 
-	return &KeyUnwrapper{gcm: gcm}, nil
+	return &KeyUnwrapper{gcm: gcm, dateKeys: newProxyDateKeys(proxySecretKey)}, nil
 }
 
 // Unwrap decrypts and parses the X-Tigris-Proxy-Signing-Keys header value.
 // The accessKey is used as additional authenticated data (AAD) to prevent
 // ciphertext transplant attacks between different clients.
 func (u *KeyUnwrapper) Unwrap(headerValue string, accessKey string) ([]SigningKeyEntry, error) {
+	return openSigningKeys(u.gcm, headerValue, accessKey)
+}
+
+func (u *KeyUnwrapper) UnwrapV2(headerValue, accessKey, proxyTimestamp string) ([]SigningKeyEntry, error) {
+	date, err := proxyDateOf(proxyTimestamp)
+	if err != nil {
+		return nil, err
+	}
+
+	key, err := u.dateKeys.forDate(date)
+	if err != nil {
+		return nil, err
+	}
+
+	return openSigningKeys(key.gcm, headerValue, accessKey)
+}
+
+func openSigningKeys(gcm cipher.AEAD, headerValue, accessKey string) ([]SigningKeyEntry, error) {
 	// Base64 decode
 	raw, err := base64.StdEncoding.DecodeString(headerValue)
 	if err != nil {
@@ -57,7 +76,7 @@ func (u *KeyUnwrapper) Unwrap(headerValue string, accessKey string) ([]SigningKe
 	}
 
 	// Validate minimum length: nonce (12) + at least 1 byte ciphertext + GCM tag (16)
-	if len(raw) < gcmNonceSize+1+u.gcm.Overhead() {
+	if len(raw) < gcmNonceSize+1+gcm.Overhead() {
 		return nil, fmt.Errorf("signing keys header too short: %d bytes", len(raw))
 	}
 
@@ -66,7 +85,7 @@ func (u *KeyUnwrapper) Unwrap(headerValue string, accessKey string) ([]SigningKe
 	ciphertext := raw[gcmNonceSize:]
 
 	// Decrypt with client access key as AAD
-	plaintext, err := u.gcm.Open(nil, nonce, ciphertext, []byte(accessKey))
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, []byte(accessKey))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt signing keys: %w", err)
 	}
