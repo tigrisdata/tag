@@ -1577,7 +1577,28 @@ func TestProxyProtocolVersion(t *testing.T) {
 		return Load(path)
 	}
 
-	t.Run("defaults to 1", func(t *testing.T) {
+	t.Run("defaults to 2", func(t *testing.T) {
+		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Upstream.ProxyProtocol() != 2 {
+			t.Errorf("ProxyProtocol() = %d, want 2", cfg.Upstream.ProxyProtocol())
+		}
+	})
+
+	t.Run("1 from the file", func(t *testing.T) {
+		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 1\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Upstream.ProxyProtocol() != 1 {
+			t.Errorf("ProxyProtocol() = %d, want 1", cfg.Upstream.ProxyProtocol())
+		}
+	})
+
+	t.Run("1 from the environment", func(t *testing.T) {
+		t.Setenv("TAG_PROXY_PROTOCOL_VERSION", "1")
 		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n")
 		if err != nil {
 			t.Fatalf("Load() error = %v", err)
@@ -1587,19 +1608,9 @@ func TestProxyProtocolVersion(t *testing.T) {
 		}
 	})
 
-	t.Run("2 from the file", func(t *testing.T) {
-		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 2\n")
-		if err != nil {
-			t.Fatalf("Load() error = %v", err)
-		}
-		if cfg.Upstream.ProxyProtocol() != 2 {
-			t.Errorf("ProxyProtocol() = %d, want 2", cfg.Upstream.ProxyProtocol())
-		}
-	})
-
-	t.Run("2 from the environment", func(t *testing.T) {
+	t.Run("2 from the environment overrides 1 from the file", func(t *testing.T) {
 		t.Setenv("TAG_PROXY_PROTOCOL_VERSION", "2")
-		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n")
+		cfg, err := load(t, "upstream:\n  endpoint: https://t3.storage.dev\n  proxy_protocol_version: 1\n")
 		if err != nil {
 			t.Fatalf("Load() error = %v", err)
 		}

@@ -222,12 +222,12 @@ type UpstreamConfig struct {
 	MaxIdleConnsPerHost int    `yaml:"max_idle_conns_per_host"` // HTTP connection pool size per host (default: 100)
 	TransparentProxy    *bool  `yaml:"transparent_proxy"`       // Forward client requests as-is with proxy headers (default: true when nil)
 
-	ProxyProtocolVersion *int `yaml:"proxy_protocol_version"` // Transparent proxy protocol spoken to Tigris: 1 (default when nil) or 2
+	ProxyProtocolVersion *int `yaml:"proxy_protocol_version"` // Transparent proxy protocol spoken to Tigris: 1 or 2 (default when nil)
 }
 
 func (u *UpstreamConfig) ProxyProtocol() int {
 	if u.ProxyProtocolVersion == nil {
-		return 1
+		return 2
 	}
 	return *u.ProxyProtocolVersion
 }
