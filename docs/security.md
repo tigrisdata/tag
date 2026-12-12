@@ -106,7 +106,7 @@ Client                     TAG                          Tigris
 
 **AuthzCache** tracks per-bucket authorization decisions, indexed by `accessKey|bucket`. Authorization for one bucket does not grant access to others. Configurable via `TAG_AUTHZ_CACHE_TTL` (default: 10 minutes).
 
-**KeyUnwrapper** decrypts the `X-Tigris-Proxy-Signing-Keys` response header using AES-256-GCM with `SHA256(proxy_secret_key)` as the encryption key. With proxy protocol 2 the encryption key is the SigV4 signing key of TAG's access key for region `auto` and the service name `tigris-proxy-wrap`, for the day of the timestamp TAG sent on that request. The client's access key is used as Additional Authenticated Data (AAD) to prevent ciphertext transplant attacks between access keys.
+**KeyUnwrapper** decrypts the `X-Tigris-Proxy-Signing-Keys` response header using AES-256-GCM. With proxy protocol 1 the encryption key is `SHA256(proxy_secret_key)`. With proxy protocol 2 (the default) the encryption key is the SigV4 signing key derived from TAG's secret key for region `auto` and the service name `tigris-proxy-wrap`, for the day of the timestamp TAG sent on that request. The client's access key is used as Additional Authenticated Data (AAD) to prevent ciphertext transplant attacks between access keys.
 
 **RequestValidator** performs cryptographic SigV4 validation using stored signing keys. Uses constant-time comparison (HMAC-Equal) to prevent timing attacks. Enforces a 15-minute clock skew tolerance.
 
@@ -160,11 +160,27 @@ Clients cannot forge proxy headers because TAG always overwrites them:
 
 ### Proxy Signature Computation
 
-TAG computes the proxy signature using its own secret key:
+TAG signs the same canonical string under both protocol versions:
 
 ```text
 canonical_string = forwarded_host + "\n" + timestamp + "\n" + method + "\n" + path
-signature = HMAC-SHA256(TAG_secret_key, canonical_string)
+```
+
+**Protocol 2 (default)** signs with a key derived from TAG's secret key for the UTC day of the timestamp:
+
+```text
+date      = UTC day of timestamp, as YYYYMMDD
+k_date    = HMAC-SHA256("AWS4" + TAG_secret_key, date)
+k_region  = HMAC-SHA256(k_date, "auto")
+k_service = HMAC-SHA256(k_region, "tigris-proxy-sign")
+sign_key  = HMAC-SHA256(k_service, "aws4_request")
+signature = "v2=" + hex(HMAC-SHA256(sign_key, canonical_string))
+```
+
+**Protocol 1** signs with the secret key itself:
+
+```text
+signature = hex(HMAC-SHA256(TAG_secret_key, canonical_string))
 ```
 
 Only TAG (and Tigris, which knows TAG's key) can produce a valid proxy signature.

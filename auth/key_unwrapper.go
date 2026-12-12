@@ -22,8 +22,12 @@ type SigningKeyEntry struct {
 }
 
 // KeyUnwrapper decrypts derived signing keys from the X-Tigris-Proxy-Signing-Keys
-// response header. Keys are encrypted with AES-256-GCM using SHA256(proxy_secret_key)
-// as the encryption key and the client's access key as AAD.
+// response header. Keys are encrypted with AES-256-GCM, with the client's access
+// key as AAD. The encryption key depends on the proxy protocol of the request the
+// header answers. Protocol 1 (Unwrap) uses SHA256(proxy_secret_key). Protocol 2
+// (UnwrapV2) uses the SigV4 signing key of the proxy secret key for region "auto"
+// and service "tigris-proxy-wrap", for the UTC day of the X-Tigris-Proxy-Timestamp
+// TAG sent on that request.
 type KeyUnwrapper struct {
 	gcm      cipher.AEAD
 	dateKeys *proxyDateKeys
@@ -47,7 +51,8 @@ func NewKeyUnwrapper(proxySecretKey string) (*KeyUnwrapper, error) {
 	return &KeyUnwrapper{gcm: gcm, dateKeys: newProxyDateKeys(proxySecretKey)}, nil
 }
 
-// Unwrap decrypts and parses the X-Tigris-Proxy-Signing-Keys header value.
+// Unwrap decrypts and parses the X-Tigris-Proxy-Signing-Keys header value that
+// answers a proxy protocol 1 request.
 // The accessKey is used as additional authenticated data (AAD) to prevent
 // ciphertext transplant attacks between different clients.
 func (u *KeyUnwrapper) Unwrap(headerValue string, accessKey string) ([]SigningKeyEntry, error) {
