@@ -106,7 +106,7 @@ Client                     TAG                          Tigris
 
 **AuthzCache** tracks per-bucket authorization decisions, indexed by `accessKey|bucket`. Authorization for one bucket does not grant access to others. Configurable via `TAG_AUTHZ_CACHE_TTL` (default: 10 minutes).
 
-**KeyUnwrapper** decrypts the `X-Tigris-Proxy-Signing-Keys` response header using AES-256-GCM. With proxy protocol 1 the encryption key is `SHA256(proxy_secret_key)`. With proxy protocol 2 (the default) the encryption key is the SigV4 signing key of TAG's access key for region `auto` and the service name `tigris-proxy-wrap`, for the day of the timestamp TAG sent on that request. The client's access key is used as Additional Authenticated Data (AAD) to prevent ciphertext transplant attacks between access keys.
+**KeyUnwrapper** decrypts the `X-Tigris-Proxy-Signing-Keys` response header using AES-256-GCM. With proxy protocol 1 the encryption key is `SHA256(proxy_secret_key)`. With proxy protocol 2 (the default) the encryption key is the SigV4 signing key derived from TAG's secret key for region `auto` and the service name `tigris-proxy-wrap`, for the day of the timestamp TAG sent on that request. The client's access key is used as Additional Authenticated Data (AAD) to prevent ciphertext transplant attacks between access keys.
 
 **RequestValidator** performs cryptographic SigV4 validation using stored signing keys. Uses constant-time comparison (HMAC-Equal) to prevent timing attacks. Enforces a 15-minute clock skew tolerance.
 
