@@ -221,6 +221,15 @@ type UpstreamConfig struct {
 	Region              string `yaml:"region"`                  // AWS region for signing (default: auto)
 	MaxIdleConnsPerHost int    `yaml:"max_idle_conns_per_host"` // HTTP connection pool size per host (default: 100)
 	TransparentProxy    *bool  `yaml:"transparent_proxy"`       // Forward client requests as-is with proxy headers (default: true when nil)
+
+	ProxyProtocolVersion *int `yaml:"proxy_protocol_version"` // Transparent proxy protocol spoken to Tigris: 1 or 2 (default when nil)
+}
+
+func (u *UpstreamConfig) ProxyProtocol() int {
+	if u.ProxyProtocolVersion == nil {
+		return 2
+	}
+	return *u.ProxyProtocolVersion
 }
 
 // IsTransparentProxy returns whether transparent proxy mode is enabled.
@@ -677,6 +686,14 @@ func applyEnvOverrides(cfg *Config) {
 		}
 	}
 
+	if val := os.Getenv("TAG_PROXY_PROTOCOL_VERSION"); val != "" {
+		version, err := strconv.Atoi(val)
+		if err != nil {
+			version = -1
+		}
+		cfg.Upstream.ProxyProtocolVersion = &version
+	}
+
 	// Disable cache from environment (explicit disable takes precedence)
 	if disabled := os.Getenv("TAG_CACHE_DISABLED"); disabled == "true" || disabled == "1" {
 		cfg.Cache.SetEnabled(false)
@@ -876,6 +893,15 @@ func applyEnvOverrides(cfg *Config) {
 	}
 }
 
+func validateProxyProtocol(version int) error {
+	switch version {
+	case 1, 2:
+		return nil
+	default:
+		return fmt.Errorf("upstream.proxy_protocol_version must be 1 or 2, got %d", version)
+	}
+}
+
 // validate checks that the final configuration is valid.
 func validate(cfg *Config) error {
 	if err := validateMode(cfg); err != nil {
@@ -885,6 +911,9 @@ func validate(cfg *Config) error {
 	// Tigris-specific). Tiered is allowed on any S3-compatible endpoint — it
 	// derives its forwarding flavor from the endpoint (ForwardsTransparently).
 	if err := validateUpstreamEndpoint(cfg.Upstream.Endpoint, cfg.ResolvedMode() == ModeTransparent); err != nil {
+		return err
+	}
+	if err := validateProxyProtocol(cfg.Upstream.ProxyProtocol()); err != nil {
 		return err
 	}
 	if err := validateTLS(&cfg.Server); err != nil {

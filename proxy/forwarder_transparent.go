@@ -17,6 +17,11 @@ import (
 // signingKeysHeader is the response header containing encrypted derived signing keys.
 const signingKeysHeader = "X-Tigris-Proxy-Signing-Keys"
 
+const (
+	proxyTimestampHeader = "X-Tigris-Proxy-Timestamp"
+	proxySignatureHeader = "X-Tigris-Proxy-Signature"
+)
+
 // transparentForwarder forwards client requests as-is (preserving their
 // Authorization header) and adds proxy headers so Tigris validates the
 // signature against the original host. Used when TAG acts as a transparent proxy.
@@ -192,8 +197,8 @@ func (f *transparentForwarder) buildTransparentRequest(ctx context.Context, r *h
 	proxyHeaders := f.proxySigner.ComputeProxyHeaders(forwardedHost, r.Method, reqPath)
 	fwdReq.Header.Set("X-Tigris-Forwarded-Host", proxyHeaders.ForwardedHost)
 	fwdReq.Header.Set("X-Tigris-Proxy-Access-Key", proxyHeaders.ProxyAccessKey)
-	fwdReq.Header.Set("X-Tigris-Proxy-Timestamp", proxyHeaders.ProxyTimestamp)
-	fwdReq.Header.Set("X-Tigris-Proxy-Signature", proxyHeaders.ProxySignature)
+	fwdReq.Header.Set(proxyTimestampHeader, proxyHeaders.ProxyTimestamp)
+	fwdReq.Header.Set(proxySignatureHeader, proxyHeaders.ProxySignature)
 
 	return fwdReq, nil
 }
@@ -338,6 +343,14 @@ func (f *transparentForwarder) DoRequestWithCreds(ctx context.Context, r *http.R
 	return f.executeRequest(fwdReq, r.ContentLength, r)
 }
 
+func (f *transparentForwarder) unwrapSigningKeys(resp *http.Response, headerVal, accessKey string) ([]auth.SigningKeyEntry, error) {
+	if sent := resp.Request; sent != nil && auth.IsProxySignatureV2(sent.Header.Get(proxySignatureHeader)) {
+		return f.keyUnwrapper.UnwrapV2(headerVal, accessKey, sent.Header.Get(proxyTimestampHeader))
+	}
+
+	return f.keyUnwrapper.Unwrap(headerVal, accessKey)
+}
+
 // learnSigningKeys extracts and caches derived signing keys from the Tigris response.
 // The signing keys header is always stripped before the response reaches the client.
 // Learning identity keys does not grant authorization to read cached objects.
@@ -364,7 +377,7 @@ func (f *transparentForwarder) learnSigningKeys(resp *http.Response, r *http.Req
 		return
 	}
 
-	entries, err := f.keyUnwrapper.Unwrap(headerVal, authInfo.AccessKey)
+	entries, err := f.unwrapSigningKeys(resp, headerVal, authInfo.AccessKey)
 	if err != nil {
 		log.Warn().Err(err).Str("access_key", authInfo.AccessKey).Msg("Failed to unwrap signing keys")
 		return

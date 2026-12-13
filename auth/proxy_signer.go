@@ -13,13 +13,21 @@ import (
 type ProxySigner struct {
 	accessKey string
 	secretKey string
+	version   int
+	dateKeys  *proxyDateKeys
 }
 
 // NewProxySigner creates a new proxy signer with TAG's own Tigris credentials.
 func NewProxySigner(accessKey, secretKey string) *ProxySigner {
+	return NewProxySignerWithProtocol(accessKey, secretKey, ProxyProtocolV1)
+}
+
+func NewProxySignerWithProtocol(accessKey, secretKey string, version int) *ProxySigner {
 	return &ProxySigner{
 		accessKey: accessKey,
 		secretKey: secretKey,
+		version:   version,
+		dateKeys:  newProxyDateKeys(secretKey),
 	}
 }
 
@@ -36,21 +44,31 @@ type ProxyHeaders struct {
 // method is the HTTP method (GET, PUT, etc.).
 // path is the URL path (e.g., /bucket/object.jpg).
 func (s *ProxySigner) ComputeProxyHeaders(forwardedHost, method, path string) *ProxyHeaders {
-	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+	now := time.Now()
+	timestamp := strconv.FormatInt(now.Unix(), 10)
 
 	// Build canonical string: forwarded_host\ntimestamp\nmethod\npath
 	canonicalString := fmt.Sprintf("%s\n%s\n%s\n%s", forwardedHost, timestamp, method, path)
-
-	// HMAC-SHA256 signature using TAG's secret key
-	signature := hex.EncodeToString(hmacSHA256([]byte(s.secretKey), []byte(canonicalString)))
 
 	return &ProxyHeaders{
 		ForwardedHost:  forwardedHost,
 		ProxyAccessKey: s.accessKey,
 		ProxyTimestamp: timestamp,
-		ProxySignature: signature,
+		ProxySignature: s.sign(now, canonicalString),
 	}
 }
+
+func (s *ProxySigner) sign(now time.Time, canonicalString string) string {
+	if s.version == ProxyProtocolV2 {
+		if key, err := s.dateKeys.forDate(now.UTC().Format(proxyDateLayout)); err == nil {
+			return proxySignatureV2Prefix + hex.EncodeToString(hmacSHA256(key.signKey, []byte(canonicalString)))
+		}
+	}
+
+	return hex.EncodeToString(hmacSHA256([]byte(s.secretKey), []byte(canonicalString)))
+}
+
+func (s *ProxySigner) ProtocolVersion() int { return s.version }
 
 // AccessKey returns the proxy access key.
 func (s *ProxySigner) AccessKey() string { return s.accessKey }
