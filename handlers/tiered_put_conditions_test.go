@@ -142,11 +142,14 @@ func TestTieredPutRepeatedConditions(t *testing.T) {
 			f := newTieredConditionFixture(t, flavor == "transparent")
 			for _, tc := range []struct {
 				name, header, leading string
+				miss                  bool
 				weak                  bool
 				accept                bool
 			}{
 				{name: "match later", header: "If-Match", leading: `"different"`, accept: true},
 				{name: "none match later", header: "If-None-Match", leading: `"different"`},
+				{name: "no match", header: "If-Match", leading: `"different"`, miss: true},
+				{name: "no match permits replacement", header: "If-None-Match", leading: `"different"`, miss: true, accept: true},
 				{name: "match empty first", header: "If-Match", accept: true},
 				{name: "none match empty first", header: "If-None-Match"},
 				{name: "weak match later", header: "If-Match", leading: `"different"`, weak: true},
@@ -155,15 +158,23 @@ func TestTieredPutRepeatedConditions(t *testing.T) {
 				{name: "none match after quoted comma", header: "If-None-Match", leading: `"other,tag"`},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					for _, form := range []string{"joined", "repeated"} {
+					for _, form := range []string{"joined", "repeated", "reversed", "middle"} {
 						t.Run(form, func(t *testing.T) {
 							key := strings.ReplaceAll(tc.name, " ", "-") + "-" + form
 							etag, version := f.seed(t, key)
+							if tc.miss {
+								etag = `"other,*,tag"`
+							}
 							if tc.weak {
 								etag = "W/" + etag
 							}
 							values := []string{tc.leading, etag}
-							if form == "joined" {
+							switch form {
+							case "reversed":
+								values = []string{etag, tc.leading}
+							case "middle":
+								values = []string{tc.leading, `"other"`, etag, `"last"`}
+							case "joined":
 								values = []string{strings.Join(values, ",")}
 							}
 							w, read := f.request(t, http.MethodPut, key, "new body", tc.header, values)
@@ -190,43 +201,49 @@ func TestTieredPutRepeatedConditions(t *testing.T) {
 func TestTieredPutRepeatedConditionRouting(t *testing.T) {
 	for _, header := range []string{"If-Match", "If-None-Match"} {
 		for _, prior := range []string{"over budget local", "upstream marker"} {
-			t.Run(header+"/"+prior, func(t *testing.T) {
-				f := newTieredConditionFixture(t, true)
-				etag, version := f.seed(t, "object")
-				if prior == "upstream marker" {
-					meta, found, err := f.store.GetMeta(t.Context(), signingMetadataBucket, "object")
-					if err != nil || !found {
-						t.Fatalf("read marker seed: found=%v err=%v", found, err)
+			for _, shape := range []string{"pair", "trailing empty"} {
+				t.Run(header+"/"+prior+"/"+shape, func(t *testing.T) {
+					f := newTieredConditionFixture(t, true)
+					etag, version := f.seed(t, "object")
+					if prior == "upstream marker" {
+						meta, found, err := f.store.GetMeta(t.Context(), signingMetadataBucket, "object")
+						if err != nil || !found {
+							t.Fatalf("read marker seed: found=%v err=%v", found, err)
+						}
+						meta.BodyUpstream = true
+						if wrote, err := f.store.PutMetaIfVersion(t.Context(), signingMetadataBucket, "object", meta, 60, version); err != nil || !wrote {
+							t.Fatalf("seed marker: wrote=%v err=%v", wrote, err)
+						}
+						_, version, _, err = f.store.GetMetaWithVersion(t.Context(), signingMetadataBucket, "object")
+						if err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						f.client.used.Store(1100)
 					}
-					meta.BodyUpstream = true
-					if wrote, err := f.store.PutMetaIfVersion(t.Context(), signingMetadataBucket, "object", meta, 60, version); err != nil || !wrote {
-						t.Fatalf("seed marker: wrote=%v err=%v", wrote, err)
+					// An empty first field must not hide a later condition from the
+					// disk-shed exemption or the upstream-marker routing decision.
+					if header == "If-Match" {
+						etag = `"different"`
 					}
-					_, version, _, err = f.store.GetMetaWithVersion(t.Context(), signingMetadataBucket, "object")
-					if err != nil {
-						t.Fatal(err)
+					values := []string{"", etag}
+					if shape == "trailing empty" {
+						values = append(values, "")
 					}
-				} else {
-					f.client.used.Store(1100)
-				}
-				// An empty first field must not hide a later condition from the
-				// disk-shed exemption or the upstream-marker routing decision.
-				if header == "If-Match" {
-					etag = `"different"`
-				}
-				w, read := f.request(t, http.MethodPut, "object", "new body", header, []string{"", etag})
-				meta, nextVersion, found, err := f.store.GetMetaWithVersion(t.Context(), signingMetadataBucket, "object")
-				if err != nil || !found || meta == nil {
-					t.Fatalf("read metadata after PUT: found=%v err=%v", found, err)
-				}
-				wantForwards := int64(0)
-				if prior == "upstream marker" {
-					wantForwards = 1
-				}
-				if w.Code != http.StatusPreconditionFailed || nextVersion != version || f.forwards.Load() != wantForwards || (prior == "over budget local" && read != 0) {
-					t.Errorf("conditional routing: status=%d read=%d version=%d->%d forwards=%d; want 412, unchanged metadata and %d forwards", w.Code, read, version, nextVersion, f.forwards.Load(), wantForwards)
-				}
-			})
+					w, read := f.request(t, http.MethodPut, "object", "new body", header, values)
+					meta, nextVersion, found, err := f.store.GetMetaWithVersion(t.Context(), signingMetadataBucket, "object")
+					if err != nil || !found || meta == nil {
+						t.Fatalf("read metadata after PUT: found=%v err=%v", found, err)
+					}
+					wantForwards := int64(0)
+					if prior == "upstream marker" {
+						wantForwards = 1
+					}
+					if w.Code != http.StatusPreconditionFailed || nextVersion != version || f.forwards.Load() != wantForwards || (prior == "over budget local" && read != 0) {
+						t.Errorf("conditional routing: status=%d read=%d version=%d->%d forwards=%d; want 412, unchanged metadata and %d forwards", w.Code, read, version, nextVersion, f.forwards.Load(), wantForwards)
+					}
+				})
+			}
 		}
 	}
 }
