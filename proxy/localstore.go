@@ -424,8 +424,8 @@ func (s *Service) handleOriginlessPut(w http.ResponseWriter, r *http.Request, pr
 		}
 	}
 	conditional := false
-	ifMatch := r.Header.Get("If-Match")
-	ifNoneMatch := r.Header.Get("If-None-Match")
+	ifMatch := clientETagList(r.Header.Values("If-Match"))
+	ifNoneMatch := clientETagList(r.Header.Values("If-None-Match"))
 	if ifMatch != "" || ifNoneMatch != "" {
 		conditional = true
 		// Existence means SERVABLE existence — the same gate every read uses. An
