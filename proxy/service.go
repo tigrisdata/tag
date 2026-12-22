@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -1447,15 +1448,60 @@ func ParseBucketKey(r *http.Request) (bucket, key string) {
 	return
 }
 
-// hasNoAuthCredentials returns true if the request carries no SigV4 credentials
-// (no Authorization header and no X-Amz-Credential query parameter).
-func hasNoAuthCredentials(r *http.Request) bool {
-	return r.Header.Get("Authorization") == "" &&
-		r.URL.Query().Get("X-Amz-Credential") == ""
+// hasNonEmptyHeader reports whether h contains any non-empty value for name.
+func hasNonEmptyHeader(h http.Header, name string) bool {
+	for _, v := range h.Values(name) {
+		if v != "" {
+			return true
+		}
+	}
+	return false
 }
 
-// isAnonymousRequest returns true if the request has no SigV4 authentication
-// and the auth result indicates it was not validated (AuthNotValidated with no error).
+// isAuthQueryParam reports whether a query parameter name carries S3
+// authentication credentials, a signature, or a temporary security token
+// (SigV4 or SigV2). Non-credential metadata such as stray expiry/date
+// parameters is excluded so public-bucket links with leftover parameters remain
+// anonymous.
+func isAuthQueryParam(name string) bool {
+	switch {
+	case strings.EqualFold(name, "X-Amz-Credential"),
+		strings.EqualFold(name, "X-Amz-Signature"),
+		strings.EqualFold(name, "X-Amz-Security-Token"),
+		strings.EqualFold(name, "AWSAccessKeyId"),
+		strings.EqualFold(name, "Signature"),
+		strings.EqualFold(name, "SecurityToken"):
+		return true
+	default:
+		return false
+	}
+}
+
+// hasNoAuthCredentials reports whether the request carries no S3 authentication
+// credentials (neither auth headers nor SigV4/SigV2 query credentials).
+// Malformed query strings fail closed and return false.
+func hasNoAuthCredentials(r *http.Request) bool {
+	if hasNonEmptyHeader(r.Header, "Authorization") ||
+		hasNonEmptyHeader(r.Header, "X-Amz-Security-Token") {
+		return false
+	}
+	if r.URL == nil || r.URL.RawQuery == "" {
+		return true
+	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return false
+	}
+	for name := range query {
+		if isAuthQueryParam(name) {
+			return false
+		}
+	}
+	return true
+}
+
+// isAnonymousRequest reports whether the request carries no authentication
+// credentials and local auth returned AuthNotValidated with no error.
 func isAnonymousRequest(r *http.Request, result AuthResult, authErr error) bool {
 	return authErr == nil && result == AuthNotValidated && hasNoAuthCredentials(r)
 }
