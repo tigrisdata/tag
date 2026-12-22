@@ -248,6 +248,29 @@ func TestTieredPutRepeatedConditionRouting(t *testing.T) {
 	}
 }
 
+func TestTieredPutRepeatedEmptyConditions(t *testing.T) {
+	for _, header := range []string{"If-Match", "If-None-Match"} {
+		for _, values := range [][]string{{" "}, {"", ""}, {"", " "}} {
+			t.Run(header+"/"+strconv.Quote(strings.Join(values, ",")), func(t *testing.T) {
+				f := newTieredConditionFixture(t, true)
+				f.seed(t, "object")
+				w, _ := f.request(t, http.MethodPut, "object", "new body", header, values)
+				get, _ := f.request(t, http.MethodGet, "object", "", "", nil)
+				if w.Code != http.StatusOK || get.Code != http.StatusOK || get.Body.String() != "new body" {
+					t.Errorf("empty conditions: PUT=%d GET=(%d, %q), want 200 and new body", w.Code, get.Code, get.Body.String())
+				}
+
+				// Without a condition the disk budget still sends the PUT upstream.
+				f.client.used.Store(1100)
+				w, _ = f.request(t, http.MethodPut, "object", "shed body", header, values)
+				if w.Code != http.StatusPreconditionFailed || f.forwards.Load() != 1 {
+					t.Errorf("over budget PUT=%d forwards=%d, want upstream 412 and one forward", w.Code, f.forwards.Load())
+				}
+			})
+		}
+	}
+}
+
 func TestTieredPutRepeatedWildcardExistence(t *testing.T) {
 	for _, header := range []string{"If-Match", "If-None-Match"} {
 		for _, state := range []string{"live", "missing", "missing body"} {

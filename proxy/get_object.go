@@ -950,22 +950,17 @@ func (s *Service) handleRangeWithBackgroundCache(
 	return nil
 }
 
-// clientIfNoneMatch combines repeated If-None-Match field values into the
-// comma-separated list defined by the HTTP field. Empty field values do not
-// replace a later nonempty validator.
-func clientIfNoneMatch(r *http.Request) (string, bool) {
-	if r == nil {
-		return "", false
-	}
-	values := r.Header.Values("If-None-Match")
+// clientETagList combines nonempty If-Match or If-None-Match field lines
+// without modifying the signed headers. Empty lines alone aren't a condition.
+func clientETagList(values []string) string {
 	if len(values) == 0 {
-		return "", false
+		return ""
 	}
 	if len(values) == 1 {
 		if strings.TrimSpace(values[0]) == "" {
-			return "", false
+			return ""
 		}
-		return values[0], true
+		return values[0]
 	}
 
 	nonempty := make([]string, 0, len(values))
@@ -974,14 +969,7 @@ func clientIfNoneMatch(r *http.Request) (string, bool) {
 			nonempty = append(nonempty, value)
 		}
 	}
-	switch len(nonempty) {
-	case 0:
-		return "", false
-	case 1:
-		return nonempty[0], true
-	default:
-		return strings.Join(nonempty, ","), true
-	}
+	return strings.Join(nonempty, ",")
 }
 
 // clientNotModified evaluates GET validators in RFC 7232 order. If-None-Match
@@ -1003,7 +991,7 @@ func clientNotModifiedWithWildcard(r *http.Request, meta *cache.CachedObjectMeta
 	if r == nil || meta == nil {
 		return false
 	}
-	if inm, ok := clientIfNoneMatch(r); ok {
+	if inm := clientETagList(r.Header.Values("If-None-Match")); inm != "" {
 		if wildcardMatchesExisting && strings.TrimSpace(inm) == "*" {
 			return true
 		}
