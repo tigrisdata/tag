@@ -319,17 +319,10 @@ var originlessIgnoredParams = []string{
 }
 
 func originlessPlainObject(r *http.Request) bool {
-	if r.Header.Get("X-Amz-Copy-Source") != "" {
+	if hasCopySourceHeader(r) {
 		return false
 	}
-	if r.URL.RawQuery == "" {
-		return true
-	}
-	q := r.URL.Query()
-	for _, p := range originlessIgnoredParams {
-		q.Del(p)
-	}
-	return len(q) == 0
+	return isPlainObjectQuery(r.URL.RawQuery)
 }
 
 // HandleOriginlessPut stores an object directly into the local cache — the

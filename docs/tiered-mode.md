@@ -101,14 +101,18 @@ counted in `tag_cache_populate_disk_shed_total`; see
 
 ## Authentication
 
-The transparent-proxy flow, unchanged. Tiered semantics apply only to requests
-whose SigV4 signature TAG validated locally; a request it cannot validate yet
-(unknown key, anonymous) forwards to upstream exactly as in transparent mode,
-and keys are learned from those responses. Until keys are learned, reads
-behave like cache misses, and small writes land in the upstream tier (with a
-marker, so they stay readable) — the first such write's 2xx is itself what
-teaches the keys, and re-tier-on-read moves those objects into the local tier
-on their first validated read.
+The transparent-proxy flow, with operation-scoped bucket grants. Tiered
+semantics apply only to requests whose SigV4 signature TAG validated locally
+and whose `(accessKey, bucket, operation)` grant is cached (`read` for
+`GetObject`/`HeadObject`, `write` for plain `PutObject`, `delete` for plain
+`DeleteObject`); a request without that operation's grant (unknown key,
+anonymous, expired, or read-only client attempting a mutation) forwards to
+upstream for authoritative enforcement, and keys and operation grants are
+learned from those 2xx responses. Until the write grant is cached, small writes
+land in the upstream tier (with a marker, so they stay readable) — the first
+such write's 2xx is itself what teaches the keys and write grant, and
+re-tier-on-read moves those objects into the local tier on their first
+validated read.
 
 **Forwarding flavor is decided by the endpoint.** Tiering is a caching
 topology, not a forwarding flavor: a tiered deployment fronting a Tigris

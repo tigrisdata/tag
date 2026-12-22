@@ -47,11 +47,11 @@ func (f *transparentForwarder) initInterceptor() {
 
 // interceptResponse is called by base forwarder methods after receiving the
 // upstream response but before headers are sent to the client. It learns
-// signing keys, grants authorization only for successful object reads, and
-// revokes authZ on 403s.
+// signing keys, grants operation-scoped authorization for recognized object
+// operations, and revokes authZ on 403s.
 func (f *transparentForwarder) interceptResponse(resp *http.Response, originalReq *http.Request) {
 	f.learnSigningKeys(resp, originalReq)
-	f.grantReadAuthorization(resp, originalReq)
+	f.grantAuthorization(resp, originalReq)
 	f.handleAuthzRevocation(resp, originalReq)
 }
 
@@ -90,6 +90,101 @@ func isReadAuthorizationQuery(rawQuery string) bool {
 		}
 	}
 	return true
+}
+
+// isPlainObjectQuery accepts only query strings that select no subresource or
+// alternate S3 operation: empty queries, the SDK's no-op x-id tag, and
+// presigned-URL auth parameters. Malformed queries are rejected.
+func isPlainObjectQuery(rawQuery string) bool {
+	if rawQuery == "" {
+		return true
+	}
+
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return false
+	}
+
+	for key := range query {
+		allowed := false
+		for _, param := range originlessIgnoredParams {
+			if key == param {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false
+		}
+	}
+	return true
+}
+
+func hasCopySourceHeader(r *http.Request) bool {
+	return len(r.Header.Values("X-Amz-Copy-Source")) > 0
+}
+
+// grantedAuthzOperation returns the AuthzCache operation proved by a 2xx
+// upstream response to r, or ok=false when r does not prove a cacheable
+// object operation.
+func grantedAuthzOperation(r *http.Request) (auth.AuthzOperation, bool) {
+	if r == nil || r.URL == nil {
+		return 0, false
+	}
+	bucket, key := ParseBucketKey(r)
+	if bucket == "" || key == "" {
+		return 0, false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		if isReadAuthorizationQuery(r.URL.RawQuery) {
+			return auth.AuthzRead, true
+		}
+	case http.MethodPut:
+		if !hasCopySourceHeader(r) && isPlainObjectQuery(r.URL.RawQuery) {
+			return auth.AuthzWrite, true
+		}
+	case http.MethodDelete:
+		if isPlainObjectQuery(r.URL.RawQuery) {
+			return auth.AuthzDelete, true
+		}
+	}
+	return 0, false
+}
+
+// requiredAuthzOperation returns the AuthzCache operation required for local
+// validation of r in transparent mode, or ok=false when the request must be
+// forwarded to upstream for authorization.
+func requiredAuthzOperation(r *http.Request) (auth.AuthzOperation, bool) {
+	if r == nil || r.URL == nil {
+		return 0, false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		return auth.AuthzRead, true
+	case http.MethodPut:
+		if hasCopySourceHeader(r) || !isPlainObjectQuery(r.URL.RawQuery) {
+			return 0, false
+		}
+		return auth.AuthzWrite, true
+	case http.MethodDelete:
+		if !isPlainObjectQuery(r.URL.RawQuery) {
+			return 0, false
+		}
+		return auth.AuthzDelete, true
+	case http.MethodPost:
+		// CompleteMultipartUpload uses local validation only to bind/replay its
+		// idempotency entry to the same principal (and optionally upgrade an
+		// upstream-tier marker after upstream confirms 2xx); it never bypasses
+		// upstream mutation authorization.
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err == nil && query.Get("uploadId") != "" && query.Get("partNumber") == "" {
+			return auth.AuthzRead, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
 }
 
 // shallowHeaderCopy gives the forwarded request its own header map while
@@ -298,11 +393,17 @@ func (f *transparentForwarder) validateLocally(r *http.Request) (AuthResult, err
 		return AuthNotValidated, nil
 	}
 
-	// Check authorization cache
-	bucket, _ := ParseBucketKey(r)
-	if !f.authzCache.IsAuthorized(authInfo.AccessKey, bucket) {
+	// Check operation-scoped authorization cache
+	op, ok := requiredAuthzOperation(r)
+	if !ok {
 		metrics.RecordLocalAuthValidation("authz_expired")
-		log.Debug().Str("bucket", bucket).Msg("Local auth: authz expired for bucket")
+		log.Debug().Str("method", r.Method).Msg("Local auth: operation requires upstream authorization")
+		return AuthNotValidated, nil
+	}
+	bucket, _ := ParseBucketKey(r)
+	if !f.authzCache.IsAuthorizedFor(authInfo.AccessKey, bucket, op) {
+		metrics.RecordLocalAuthValidation("authz_expired")
+		log.Debug().Str("bucket", bucket).Str("op", op.String()).Msg("Local auth: authz expired for bucket")
 		return AuthNotValidated, nil // AuthZ expired → forward to Tigris
 	}
 
@@ -411,13 +512,21 @@ func (f *transparentForwarder) learnSigningKeys(resp *http.Response, r *http.Req
 	metrics.AuthzCacheSize.Set(float64(f.authzCache.Count()))
 }
 
-// grantReadAuthorization records bucket authorization only after an upstream
-// success from a client GetObject or HeadObject. The method, object path, and
-// query classifier reject other operations that can reach the basic object route.
-func (f *transparentForwarder) grantReadAuthorization(resp *http.Response, r *http.Request) {
+// grantAuthorization records operation-scoped bucket authorization after an
+// upstream 2xx response to a recognized client object operation:
+//   - GetObject / HeadObject -> AuthzRead
+//   - plain PutObject        -> AuthzWrite
+//   - plain DeleteObject     -> AuthzDelete
+//
+// Subresource requests, CopyObject, multipart operations, and bucket operations
+// do not grant authorization.
+func (f *transparentForwarder) grantAuthorization(resp *http.Response, r *http.Request) {
 	if f.validator == nil || f.keyUnwrapper == nil || f.authzCache == nil ||
-		resp.StatusCode < 200 || resp.StatusCode >= 300 || r == nil ||
-		(r.Method != http.MethodGet && r.Method != http.MethodHead) || !isReadAuthorizationQuery(r.URL.RawQuery) {
+		resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	op, ok := grantedAuthzOperation(r)
+	if !ok {
 		return
 	}
 
@@ -425,12 +534,9 @@ func (f *transparentForwarder) grantReadAuthorization(resp *http.Response, r *ht
 	if err != nil {
 		return
 	}
-	bucket, key := ParseBucketKey(r)
-	if bucket == "" || key == "" {
-		return
-	}
+	bucket, _ := ParseBucketKey(r)
 
-	f.authzCache.Grant(authInfo.AccessKey, bucket)
+	f.authzCache.GrantOperation(authInfo.AccessKey, bucket, op)
 	metrics.AuthzCacheSize.Set(float64(f.authzCache.Count()))
 }
 
@@ -447,6 +553,7 @@ func (f *transparentForwarder) handleAuthzRevocation(resp *http.Response, r *htt
 
 	bucket, _ := ParseBucketKey(r)
 	f.authzCache.Revoke(authInfo.AccessKey, bucket)
+	metrics.AuthzCacheSize.Set(float64(f.authzCache.Count()))
 	log.Debug().Str("access_key", maskAccessKey(authInfo.AccessKey)).Str("bucket", bucket).Msg("Authorization revoked (upstream 403)")
 }
 

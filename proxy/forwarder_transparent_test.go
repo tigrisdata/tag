@@ -692,3 +692,181 @@ func TestReadAuthorizationQueryClassifierAcceptsOnlyObjectReadQueries(t *testing
 		})
 	}
 }
+
+func TestPlainObjectQueryClassifier(t *testing.T) {
+	const presignedParams = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKID%2Fdate%2Fregion%2Fs3%2Faws4_request&X-Amz-Date=20261005T180039Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=signature&X-Amz-Security-Token=token"
+	tests := []struct {
+		name  string
+		query string
+		want  bool
+	}{
+		{name: "empty query", want: true},
+		{name: "sdk x-id", query: "x-id=PutObject", want: true},
+		{name: "presigned params", query: presignedParams, want: true},
+		{name: "presigned with x-id", query: presignedParams + "&x-id=DeleteObject", want: true},
+		{name: "tagging", query: "tagging", want: false},
+		{name: "acl", query: "acl", want: false},
+		{name: "retention", query: "retention", want: false},
+		{name: "legal-hold", query: "legal-hold", want: false},
+		{name: "versionId", query: "versionId=v1", want: false},
+		{name: "multipart part", query: "partNumber=1&uploadId=u1", want: false},
+		{name: "abort multipart", query: "uploadId=u1", want: false},
+		{name: "unknown param", query: "foo=bar", want: false},
+		{name: "malformed percent encoding", query: "tagging%ZZ", want: false},
+		{name: "semicolon separator", query: "tagging;x-id=PutObject", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isPlainObjectQuery(tt.query); got != tt.want {
+				t.Fatalf("isPlainObjectQuery(%q) = %v, want %v", tt.query, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGrantAuthorizationOperationScoping(t *testing.T) {
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		headers    http.Header
+		status     int
+		wantRead   bool
+		wantWrite  bool
+		wantDelete bool
+	}{
+		{name: "plain GET", method: http.MethodGet, path: "/bucket/key", status: http.StatusOK, wantRead: true},
+		{name: "plain HEAD", method: http.MethodHead, path: "/bucket/key", status: http.StatusOK, wantRead: true},
+		{name: "plain PUT", method: http.MethodPut, path: "/bucket/key", status: http.StatusOK, wantWrite: true},
+		{name: "plain PUT with x-id", method: http.MethodPut, path: "/bucket/key?x-id=PutObject", status: http.StatusOK, wantWrite: true},
+		{name: "plain DELETE", method: http.MethodDelete, path: "/bucket/key", status: http.StatusNoContent, wantDelete: true},
+		{name: "plain DELETE with x-id", method: http.MethodDelete, path: "/bucket/key?x-id=DeleteObject", status: http.StatusNoContent, wantDelete: true},
+		{name: "CopyObject PUT", method: http.MethodPut, path: "/bucket/key", headers: http.Header{"X-Amz-Copy-Source": {"/src/key"}}, status: http.StatusOK},
+		{name: "CopyObject PUT repeated empty-first header", method: http.MethodPut, path: "/bucket/key", headers: http.Header{"X-Amz-Copy-Source": {"", "/src/key"}}, status: http.StatusOK},
+		{name: "PUT tagging subresource", method: http.MethodPut, path: "/bucket/key?tagging", status: http.StatusOK},
+		{name: "PUT acl subresource", method: http.MethodPut, path: "/bucket/key?acl", status: http.StatusOK},
+		{name: "PUT upload part", method: http.MethodPut, path: "/bucket/key?partNumber=1&uploadId=u1", status: http.StatusOK},
+		{name: "PUT bucket creation", method: http.MethodPut, path: "/bucket", status: http.StatusOK},
+		{name: "DELETE tagging subresource", method: http.MethodDelete, path: "/bucket/key?tagging", status: http.StatusNoContent},
+		{name: "DELETE abort multipart", method: http.MethodDelete, path: "/bucket/key?uploadId=u1", status: http.StatusNoContent},
+		{name: "DELETE object version", method: http.MethodDelete, path: "/bucket/key?versionId=v1", status: http.StatusNoContent},
+		{name: "DELETE bucket", method: http.MethodDelete, path: "/bucket", status: http.StatusNoContent},
+		{name: "POST complete multipart", method: http.MethodPost, path: "/bucket/key?uploadId=u1", status: http.StatusOK},
+		{name: "POST bulk delete", method: http.MethodPost, path: "/bucket?delete", status: http.StatusOK},
+		{name: "non-2xx PUT", method: http.MethodPut, path: "/bucket/key", status: http.StatusForbidden},
+		{name: "non-2xx DELETE", method: http.MethodDelete, path: "/bucket/key", status: http.StatusForbidden},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const accessKey = "OPSCOPEKEY"
+			keys := auth.NewDerivedKeyStore(auth.DefaultDerivedKeyTTL)
+			authz := auth.NewAuthzCache(time.Minute)
+			unwrapper, err := auth.NewKeyUnwrapper(transparentResponseTestSecret)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fwd := &transparentForwarder{
+				derivedKeyStore: keys,
+				validator:       auth.NewRequestValidator(keys),
+				keyUnwrapper:    unwrapper,
+				authzCache:      authz,
+			}
+			req := transparentResponseTestRequest(t, tt.method, tt.path, accessKey)
+			for k, vals := range tt.headers {
+				for _, v := range vals {
+					req.Header.Add(k, v)
+				}
+			}
+			resp := &http.Response{StatusCode: tt.status, Header: make(http.Header)}
+			fwd.interceptResponse(resp, req)
+
+			if got := authz.IsAuthorizedFor(accessKey, "bucket", auth.AuthzRead); got != tt.wantRead {
+				t.Errorf("AuthzRead = %v, want %v", got, tt.wantRead)
+			}
+			if got := authz.IsAuthorizedFor(accessKey, "bucket", auth.AuthzWrite); got != tt.wantWrite {
+				t.Errorf("AuthzWrite = %v, want %v", got, tt.wantWrite)
+			}
+			if got := authz.IsAuthorizedFor(accessKey, "bucket", auth.AuthzDelete); got != tt.wantDelete {
+				t.Errorf("AuthzDelete = %v, want %v", got, tt.wantDelete)
+			}
+		})
+	}
+}
+
+func TestValidateLocallyRequiresOperationGrant(t *testing.T) {
+	const (
+		accessKey = "LOCALAUTHOPKEY"
+		secretKey = "local-auth-op-secret"
+		region    = "us-east-1"
+	)
+
+	now := time.Now().UTC()
+	date := now.Format("20060102")
+	creds := auth.NewCredentialStore()
+	creds.AddCredential(accessKey, secretKey)
+	signingKey, err := creds.GetSigningKey(accessKey, date, region)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keys := auth.NewDerivedKeyStore(auth.DefaultDerivedKeyTTL)
+	keys.Store(accessKey, date, region, signingKey)
+
+	sign := func(method, path string, extraHeaders http.Header) *http.Request {
+		req, err := auth.NewRequestSigner("https://upstream.example.com", region).SignRequest(
+			context.Background(), method, path, nil, "", accessKey, secretKey, extraHeaders,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+
+	tests := []struct {
+		name       string
+		grantOp    auth.AuthzOperation
+		method     string
+		path       string
+		headers    http.Header
+		wantResult AuthResult
+	}{
+		{name: "read grant validates GET", grantOp: auth.AuthzRead, method: http.MethodGet, path: "/bucket/key", wantResult: AuthValidated},
+		{name: "read grant validates HEAD", grantOp: auth.AuthzRead, method: http.MethodHead, path: "/bucket/key", wantResult: AuthValidated},
+		{name: "read grant rejects PUT", grantOp: auth.AuthzRead, method: http.MethodPut, path: "/bucket/key", wantResult: AuthNotValidated},
+		{name: "read grant rejects DELETE", grantOp: auth.AuthzRead, method: http.MethodDelete, path: "/bucket/key", wantResult: AuthNotValidated},
+		{name: "read grant validates CompleteMultipartUpload", grantOp: auth.AuthzRead, method: http.MethodPost, path: "/bucket/key?uploadId=u1", wantResult: AuthValidated},
+		{name: "read grant rejects other POST", grantOp: auth.AuthzRead, method: http.MethodPost, path: "/bucket/key?uploads", wantResult: AuthNotValidated},
+		{name: "write grant validates plain PUT", grantOp: auth.AuthzWrite, method: http.MethodPut, path: "/bucket/key", wantResult: AuthValidated},
+		{name: "write grant rejects GET", grantOp: auth.AuthzWrite, method: http.MethodGet, path: "/bucket/key", wantResult: AuthNotValidated},
+		{name: "write grant rejects HEAD", grantOp: auth.AuthzWrite, method: http.MethodHead, path: "/bucket/key", wantResult: AuthNotValidated},
+		{name: "write grant rejects DELETE", grantOp: auth.AuthzWrite, method: http.MethodDelete, path: "/bucket/key", wantResult: AuthNotValidated},
+		{name: "write grant rejects CopyObject PUT", grantOp: auth.AuthzWrite, method: http.MethodPut, path: "/bucket/key", headers: http.Header{"X-Amz-Copy-Source": {"/src/key"}}, wantResult: AuthNotValidated},
+		{name: "write grant rejects subresource PUT", grantOp: auth.AuthzWrite, method: http.MethodPut, path: "/bucket/key?tagging", wantResult: AuthNotValidated},
+		{name: "delete grant validates plain DELETE", grantOp: auth.AuthzDelete, method: http.MethodDelete, path: "/bucket/key", wantResult: AuthValidated},
+		{name: "delete grant rejects GET", grantOp: auth.AuthzDelete, method: http.MethodGet, path: "/bucket/key", wantResult: AuthNotValidated},
+		{name: "delete grant rejects PUT", grantOp: auth.AuthzDelete, method: http.MethodPut, path: "/bucket/key", wantResult: AuthNotValidated},
+		{name: "delete grant rejects subresource DELETE", grantOp: auth.AuthzDelete, method: http.MethodDelete, path: "/bucket/key?versionId=v1", wantResult: AuthNotValidated},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			authz := auth.NewAuthzCache(time.Minute)
+			authz.GrantOperation(accessKey, "bucket", tt.grantOp)
+			fwd := &transparentForwarder{
+				proxySigner:     auth.NewProxySigner("proxy-ak", "proxy-sk"),
+				derivedKeyStore: keys,
+				validator:       auth.NewRequestValidator(keys),
+				authzCache:      authz,
+			}
+			result, _, _, err := fwd.ValidateAndGetCredentials(sign(tt.method, tt.path, tt.headers))
+			if err != nil {
+				t.Fatalf("ValidateAndGetCredentials() error = %v", err)
+			}
+			if result != tt.wantResult {
+				t.Fatalf("ValidateAndGetCredentials() = %v, want %v", result, tt.wantResult)
+			}
+		})
+	}
+}

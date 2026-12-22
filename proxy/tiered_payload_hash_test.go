@@ -141,6 +141,7 @@ func newTieredPayloadHashFixture(t *testing.T, flavor payloadHashTestFlavor) *ti
 		derivedKeys.Store(payloadHashTestAccessKey, date, payloadHashTestRegion, key)
 		authorization := auth.NewAuthzCache(auth.DefaultAuthzCacheTTL)
 		authorization.Grant(payloadHashTestAccessKey, payloadHashTestBucket)
+		authorization.GrantOperation(payloadHashTestAccessKey, payloadHashTestBucket, auth.AuthzWrite)
 		forwarder = NewForwarder(credentials, upstream.URL, payloadHashTestRegion, 10,
 			auth.NewProxySigner("tag-proxy-access-key", "tag-proxy-secret-key"),
 			&LocalAuthConfig{

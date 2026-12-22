@@ -95,16 +95,16 @@ Client                     TAG                          Tigris
 
 ### Components
 
-| Component          | Purpose                                      | Capacity     | TTL                   |
-| ------------------ | -------------------------------------------- | ------------ | --------------------- |
-| `DerivedKeyStore`  | Pre-derived SigV4 signing keys               | 100K entries | 48 hours              |
-| `AuthzCache`       | Per-bucket authorization decisions           | 1M entries   | 10 min (configurable) |
-| `KeyUnwrapper`     | Decrypts signing keys from Tigris responses  | N/A          | N/A                   |
-| `RequestValidator` | Validates SigV4 signatures using stored keys | N/A          | N/A                   |
+| Component          | Purpose                                           | Capacity     | TTL                   |
+| ------------------ | ------------------------------------------------- | ------------ | --------------------- |
+| `DerivedKeyStore`  | Pre-derived SigV4 signing keys                    | 100K entries | 48 hours              |
+| `AuthzCache`       | Per-bucket, per-operation authorization decisions | 1M entries   | 10 min (configurable) |
+| `KeyUnwrapper`     | Decrypts signing keys from Tigris responses       | N/A          | N/A                   |
+| `RequestValidator` | Validates SigV4 signatures using stored keys      | N/A          | N/A                   |
 
 **DerivedKeyStore** stores pre-derived SigV4 signing keys received from Tigris, indexed by `accessKey|date|region`. The 48-hour TTL covers today and yesterday to handle SigV4 clock skew tolerance.
 
-**AuthzCache** tracks per-bucket authorization decisions, indexed by `accessKey|bucket`. Authorization for one bucket does not grant access to others. Configurable via `TAG_AUTHZ_CACHE_TTL` (default: 10 minutes).
+**AuthzCache** tracks per-bucket, per-operation authorization decisions, indexed by `accessKey|bucket|operation`. Authorization for one bucket or operation does not grant access to others. Configurable via `TAG_AUTHZ_CACHE_TTL` (default: 10 minutes).
 
 **KeyUnwrapper** decrypts the `X-Tigris-Proxy-Signing-Keys` response header using AES-256-GCM. With proxy protocol 1 the encryption key is `SHA256(proxy_secret_key)`. With proxy protocol 2 (the default) the encryption key is the SigV4 signing key derived from TAG's secret key for region `auto` and the service name `tigris-proxy-wrap`, for the day of the timestamp TAG sent on that request. The client's access key is used as Additional Authenticated Data (AAD) to prevent ciphertext transplant attacks between access keys.
 
@@ -138,15 +138,17 @@ Request arrives at TAG
 
 ## Authorization Lifecycle
 
-Authorization decisions are cached per `(accessKey, bucket)` pair. TAG may learn signing keys from any successful response with the internal header. Those keys prove identity, not read permission. TAG grants bucket authorization only after a successful upstream `GetObject` or `HeadObject` response. Successful writes and other passthrough operations do not grant cached-read access.
+Authorization decisions are cached per `(accessKey, bucket, operation)` tuple, where operation is `read`, `write`, or `delete`. TAG may learn signing keys from any successful response with the internal header; those keys prove identity, not bucket permission. Each operation class is granted independently and expires on its own TTL, so a read grant never authorizes local mutations and a write or delete grant never authorizes cached reads. Subresource requests, `CopyObject`, multipart operations, and bucket operations do not grant authorization.
 
-| Event                                              | Action                                    |
-| -------------------------------------------------- | ----------------------------------------- |
-| Upstream 2xx to client `GetObject` or `HeadObject` | `AuthzCache.Grant(accessKey, bucket)`     |
-| Tigris returns 403                                 | `AuthzCache.Revoke(accessKey, bucket)`    |
-| TTL expires (10 min default)                       | Entry removed, next request re-authorizes |
+| Event                                            | Action                                                           |
+| ------------------------------------------------ | ---------------------------------------------------------------- |
+| Upstream 2xx to client `GetObject`/`HeadObject`  | `AuthzCache.GrantOperation(accessKey, bucket, AuthzRead)`        |
+| Upstream 2xx to client plain `PutObject`         | `AuthzCache.GrantOperation(accessKey, bucket, AuthzWrite)`       |
+| Upstream 2xx to client plain `DeleteObject`      | `AuthzCache.GrantOperation(accessKey, bucket, AuthzDelete)`      |
+| Tigris returns 403                               | `AuthzCache.Revoke(accessKey, bucket)` (clears all operations)   |
+| TTL expires (10 min default)                     | Operation entry removed, next request of that type re-authorizes |
 
-Authorization is strictly per-bucket. A client may have access to some buckets but not others, and TAG enforces this at the cache level.
+Authorization is strictly per-bucket and per-operation. A client may have read-only access to a bucket or write access to some buckets and not others, and TAG enforces both boundaries at the cache level.
 
 ## Proxy Header Security
 

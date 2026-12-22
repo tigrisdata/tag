@@ -87,6 +87,7 @@ func newTieredConditionFixture(t *testing.T, transparent bool) *tieredConditionF
 		keys.Store(signingMetadataAccessKey, date, signingMetadataRegion, key)
 		authz := auth.NewAuthzCache(auth.DefaultAuthzCacheTTL)
 		authz.Grant(signingMetadataAccessKey, signingMetadataBucket)
+		authz.GrantOperation(signingMetadataAccessKey, signingMetadataBucket, auth.AuthzWrite)
 		localAuth = &proxy.LocalAuthConfig{DerivedKeyStore: keys, Validator: auth.NewRequestValidator(keys), AuthzCache: authz}
 		proxySigner = auth.NewProxySigner("proxy-access-key", "proxy-secret-key")
 	}

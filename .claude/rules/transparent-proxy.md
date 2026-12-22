@@ -41,11 +41,11 @@ TAG adds four proxy headers using HMAC-SHA256 over `forwarded_host\ntimestamp\nm
 
 ## Per-Bucket Authorization
 
-- `AuthzCache` keyed on `(accessKey, bucket)`. Auth for one bucket does not grant access to others.
-- `AuthzCache` authorization is granted only after a successful upstream client `GetObject` or `HeadObject`; writes and other passthrough operations do not grant cached-read access.
-- Signing keys may be learned from any successful Tigris response carrying the internal header; they prove identity, not read permission.
-- Revoked when Tigris returns 403
-- TTL: 10 minutes (configurable via `TAG_AUTHZ_CACHE_TTL`)
+- `AuthzCache` keyed on `(accessKey, bucket, operation)` (`AuthzRead`, `AuthzWrite`, `AuthzDelete`). Grants do not cross buckets or operations.
+- Upstream 2xx `GetObject`/`HeadObject` grants `AuthzRead`, plain `PutObject` grants `AuthzWrite`, and plain `DeleteObject` grants `AuthzDelete`; subresources, `CopyObject`, multipart, and bucket operations grant nothing.
+- Signing keys may be learned from any successful Tigris response carrying the internal header; they prove identity, not bucket permission.
+- Revoked when Tigris returns 403 (clears all operations for `(accessKey, bucket)`)
+- TTL: 10 minutes per operation entry (configurable via `TAG_AUTHZ_CACHE_TTL`)
 
 ## Auth Parsing
 
@@ -60,5 +60,5 @@ TAG adds four proxy headers using HMAC-SHA256 over `forwarded_host\ntimestamp\nm
 
 ## In-Memory Caches
 
-- `AuthzCache`: Expirable LRU with TTL, per-bucket auth decisions
+- `AuthzCache`: Expirable LRU with TTL, per-bucket per-operation auth decisions
 - `DerivedKeyStore`: Expirable LRU with TTL, pre-derived SigV4 signing keys indexed by `accessKey|date|region`
