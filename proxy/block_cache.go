@@ -1041,12 +1041,13 @@ func (s *Service) streamBlockRangeSequential(ctx context.Context, cw *countingWr
 // changed ETag invalidates the entry and truncates, and a missing one (unverifiable) just
 // truncates.
 func (s *Service) streamRemainderFromUpstream(ctx context.Context, cw *countingWriter, bucket, key, accessKey, secretKey string, meta *cache.CachedObjectMeta, absStart, absEnd int64) error {
+	anonymous := accessKey == "" && secretKey == ""
 	resp, err := s.forwarder.DoConditionalGetRequest(ctx, bucket, key, accessKey, secretKey, "", 0, fmt.Sprintf("bytes=%d-%d", absStart, absEnd))
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
+	if resp.StatusCode == http.StatusNotFound || (anonymous && isAnonymousRevalidationDenial(resp.StatusCode)) {
 		s.invalidateStaleMeta(bucket, key, meta.ETag)
 		return errBlockUpstreamGone
 	}
@@ -1455,14 +1456,28 @@ func (s *Service) beginBlockFetch(blockKey, bucket, key, accessKey, secretKey st
 	return s.beginBlockFetchWithContext(nil, blockKey, bucket, key, accessKey, secretKey, meta, blockIdx, knownMissing)
 }
 
+// blockFetchKey scopes in-flight block fetches so anonymous (unsigned) and
+// signed callers never coalesce onto the same blockFetchState. An anonymous
+// caller joining a signed fetch could otherwise receive staged private bytes
+// after public access was revoked without changing the ETag, and an
+// authenticated caller joining an anonymous fetch could fail on an unsigned
+// denial.
+func blockFetchKey(blockKey string, anonymous bool) string {
+	if anonymous {
+		return "anon|" + blockKey
+	}
+	return blockKey
+}
+
 // beginBlockFetchWithContext applies ctx only to new-state admission. Existing
 // states are still joined for single-flight coalescing; callers observe
 // cancellation while waiting on the shared state. A canceled admission without
 // an existing state returns nil; checking under blockFetchMu closes the gap
 // between a task's earlier context check and detached fetch creation.
 func (s *Service) beginBlockFetchWithContext(ctx context.Context, blockKey, bucket, key, accessKey, secretKey string, meta *cache.CachedObjectMeta, blockIdx int64, knownMissing bool) *blockFetchState {
+	fetchKey := blockFetchKey(blockKey, accessKey == "" && secretKey == "")
 	s.blockFetchMu.Lock()
-	if state := s.blockFetches[blockKey]; state != nil {
+	if state := s.blockFetches[fetchKey]; state != nil {
 		state.mu.Lock()
 		state.consumers++
 		state.mu.Unlock()
@@ -1482,14 +1497,14 @@ func (s *Service) beginBlockFetchWithContext(ctx context.Context, blockKey, buck
 		cacheDone: make(chan struct{}),
 		consumers: 1,
 	}
-	s.blockFetches[blockKey] = state
+	s.blockFetches[fetchKey] = state
 	s.blockFetchMu.Unlock()
 
 	if !s.startBackgroundTask(nil, func(ctx context.Context) {
-		s.runBlockFetch(ctx, state, blockKey, bucket, key, accessKey, secretKey, meta, blockIdx, knownMissing)
+		s.runBlockFetch(ctx, state, fetchKey, bucket, key, accessKey, secretKey, meta, blockIdx, knownMissing)
 	}) {
 		state.completeServe(nil, nil, context.Canceled)
-		s.finishBlockFetch(blockKey, state, context.Canceled)
+		s.finishBlockFetch(fetchKey, state, context.Canceled)
 	}
 	return state
 }
@@ -1655,6 +1670,7 @@ func (s *Service) fetchBlocksForAssembly(ctx context.Context, bucket, key, acces
 // (and clients that cannot report ownership) retain the prior synchronous write
 // behavior; remote owners publish the immutable bytes to assemblers first.
 func (s *Service) runBlockFetch(parent context.Context, state *blockFetchState, blockKey, bucket, key, accessKey, secretKey string, meta *cache.CachedObjectMeta, blockIdx int64, knownMissing bool) {
+	anonymous := accessKey == "" && secretKey == ""
 	fetchCtx, cancel := context.WithTimeout(parent, backgroundFetchTimeout)
 	fail := func(err error) {
 		state.completeServe(nil, nil, err)
@@ -1665,11 +1681,12 @@ func (s *Service) runBlockFetch(parent context.Context, state *blockFetchState, 
 	// A generic coalesced fetch may have been preceded by an unrelated writer,
 	// so it retains the presence recheck. The assembled path reaches here only
 	// after its own range read returned ErrNotFound; repeating that remote probe
-	// adds a serial RPC without making the staged bytes safer. A writer that
-	// races after that observed miss can at most receive an idempotent put of the
-	// same ETag-versioned block.
+	// adds a serial RPC without making the staged bytes safer. Anonymous fetches
+	// also skip the recheck so an anonymous caller that observed a missing block
+	// always validates access with an unsigned upstream request rather than
+	// serving bytes written by a racing authenticated fetch.
 	present := false
-	if !knownMissing {
+	if !knownMissing && !anonymous {
 		present, _ = s.probeBlock(fetchCtx, bucket, key, meta, blockIdx)
 	}
 	if present {
@@ -1703,8 +1720,11 @@ func (s *Service) runBlockFetch(parent context.Context, state *blockFetchState, 
 	}
 	defer resp.Body.Close()
 	// A 404 is an object-level "gone" — the cached entry is stale, so signal it for
-	// invalidation. A 403 is principal-level and must not invalidate shared metadata.
-	if resp.StatusCode == http.StatusNotFound {
+	// invalidation. For an authenticated fetch, a 403 is principal-level and must not
+	// invalidate shared metadata; for an anonymous (unsigned) fetch on a cached
+	// public-read entry, an authoritative denial (401/403/404/410) proves public
+	// access no longer holds, so signal the stale public-read metadata for invalidation.
+	if resp.StatusCode == http.StatusNotFound || (anonymous && isAnonymousRevalidationDenial(resp.StatusCode)) {
 		abort(errBlockUpstreamGone)
 		return
 	}

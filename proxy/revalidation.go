@@ -87,13 +87,12 @@ func (s *Service) revalidateAndServe(
 		// Range response — object changed, upstream returned only the requested range
 		return s.handleRevalidation206Range(ctx, w, r, bucket, key, accessKey, secretKey, meta.ETag, resp, start)
 	default:
-		// For anonymous revalidation, a 4xx response (e.g., 403 after an object is
-		// restricted/overwritten as private, or 404 after deletion) is an authoritative
-		// upstream denial: never serve stale public-read data on top of it.
-		if anonymous && resp.StatusCode >= 400 && resp.StatusCode < 500 {
-			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
-				s.invalidateStaleMeta(bucket, key, meta.ETag)
-			}
+		// For anonymous revalidation, an authoritative access/existence denial
+		// (401/403/404/410) must be returned directly: never serve stale
+		// public-read data on top of it. Transient errors (408, 429, 5xx) still
+		// fall through to the stale-cache fallback below.
+		if anonymous && isAnonymousRevalidationDenial(resp.StatusCode) {
+			s.invalidateStaleMeta(bucket, key, meta.ETag)
 			copyHeaders(w.Header(), resp.Header)
 			writeCacheStatus(w, XCacheMiss)
 			w.WriteHeader(resp.StatusCode)
@@ -851,13 +850,12 @@ func (s *Service) revalidateAndServeHead(
 		return nil
 	}
 
-	// For anonymous HEAD revalidation, a 4xx response (e.g., 403/404) is an
-	// authoritative upstream denial: never serve stale cached headers.
-	if err == nil && anonymous && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+	// For anonymous HEAD revalidation, an authoritative access/existence denial
+	// (401/403/404/410) must be returned directly: never serve stale cached headers.
+	// Transient errors (408, 429, 5xx) still fall through to serve stale below.
+	if err == nil && anonymous && isAnonymousRevalidationDenial(resp.StatusCode) {
 		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
-			s.invalidateStaleMeta(bucket, key, meta.ETag)
-		}
+		s.invalidateStaleMeta(bucket, key, meta.ETag)
 		_, _ = io.Copy(io.Discard, resp.Body)
 		copyHeaders(w.Header(), resp.Header)
 		writeCacheStatus(w, XCacheMiss)
@@ -893,6 +891,18 @@ func (s *Service) revalidateAndServeHead(
 	}
 	serveMetaHit(w, meta, "HeadObject", start)
 	return nil
+}
+
+// isAnonymousRevalidationDenial reports whether an upstream status on an
+// unsigned request is an authoritative access or existence denial rather than a
+// transient failure (such as 408, 429, or 5xx) that can safely serve stale.
+func isAnonymousRevalidationDenial(statusCode int) bool {
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return true
+	default:
+		return false
+	}
 }
 
 // shouldForceRevalidate checks if the client is requesting cache revalidation.

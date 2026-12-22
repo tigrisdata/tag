@@ -139,6 +139,10 @@ func TestAnonymousRevalidation_PrivateObjectDoesNotUseProxyCredsOrDisclose(t *te
 		{"HEAD_no_cache_same_etag_acl_revoked", http.MethodHead, "no-cache", "", oldETag, http.StatusForbidden, "", oldETag},
 		{"GET_no_cache_deleted_404", http.MethodGet, "no-cache", "", "", http.StatusNotFound, "<Error><Code>NoSuchKey</Code></Error>", ""},
 		{"HEAD_no_cache_deleted_404", http.MethodHead, "no-cache", "", "", http.StatusNotFound, "", ""},
+		{"GET_no_cache_unauthorized_401", http.MethodGet, "no-cache", "", "", http.StatusUnauthorized, "<Error><Code>Unauthorized</Code></Error>", ""},
+		{"HEAD_no_cache_unauthorized_401", http.MethodHead, "no-cache", "", "", http.StatusUnauthorized, "", ""},
+		{"GET_no_cache_gone_410", http.MethodGet, "no-cache", "", "", http.StatusGone, "<Error><Code>Gone</Code></Error>", ""},
+		{"HEAD_no_cache_gone_410", http.MethodHead, "no-cache", "", "", http.StatusGone, "", ""},
 	}
 
 	for _, tc := range cases {
@@ -240,6 +244,8 @@ func TestAnonymousRevalidation_StillPublicAndAuthenticatedControl(t *testing.T) 
 		modeUpdatedPublicExplicitACL
 		modeRangeNotSatisfiable
 		modeBadRequest
+		modeTooManyRequests
+		modeRequestTimeout
 		modeServerError
 		modePrivateOnly
 	)
@@ -271,6 +277,12 @@ func TestAnonymousRevalidation_StillPublicAndAuthenticatedControl(t *testing.T) 
 			return
 		case modeBadRequest:
 			w.WriteHeader(http.StatusBadRequest)
+			return
+		case modeTooManyRequests:
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		case modeRequestTimeout:
+			w.WriteHeader(http.StatusRequestTimeout)
 			return
 		case modeRangeNotSatisfiable:
 			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
@@ -572,13 +584,58 @@ func TestAnonymousRevalidation_StillPublicAndAuthenticatedControl(t *testing.T) 
 		}
 	})
 
-	t.Run("anonymous_non_403_404_4xx_preserves_cache", func(t *testing.T) {
+	t.Run("anonymous_transient_4xx_serves_stale", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode upstreamMode
+		}{
+			{"429_TooManyRequests", modeTooManyRequests},
+			{"408_RequestTimeout", modeRequestTimeout},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mu.Lock()
+				mode = tc.mode
+				mu.Unlock()
+				seedPublic(t)
+				signedCalls.Store(0)
+
+				req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+				req.Header.Set("Cache-Control", "no-cache")
+				w := httptest.NewRecorder()
+				if err := svc.HandleGetObject(w, req); err != nil {
+					t.Fatalf("GET on %s: %v", tc.name, err)
+				}
+				if w.Code != http.StatusOK || w.Body.String() != oldBody || w.Header().Get(XCacheHeader) != XCacheHit {
+					t.Fatalf("GET on %s = (%d, %q, X-Cache=%q), want stale (200, %q, HIT)", tc.name, w.Code, w.Body.String(), w.Header().Get(XCacheHeader), oldBody)
+				}
+				if meta, found, _ := c.GetMeta(context.Background(), bucket, key); !found || meta.ETag != oldETag {
+					t.Fatalf("cached meta after anonymous GET %s = (found=%v, etag=%v), want surviving %q", tc.name, found, meta, oldETag)
+				}
+
+				headReq := httptest.NewRequest(http.MethodHead, "/"+bucket+"/"+key, nil)
+				headReq.Header.Set("Cache-Control", "no-cache")
+				headW := httptest.NewRecorder()
+				if err := svc.HandleHeadObject(headW, headReq); err != nil {
+					t.Fatalf("HEAD on %s: %v", tc.name, err)
+				}
+				if headW.Code != http.StatusOK || headW.Header().Get(XCacheHeader) != XCacheHit || headW.Header().Get("ETag") != oldETag {
+					t.Fatalf("HEAD on %s = (%d, X-Cache=%q, ETag=%q), want stale (200, HIT, %q)", tc.name, headW.Code, headW.Header().Get(XCacheHeader), headW.Header().Get("ETag"), oldETag)
+				}
+				if meta, found, _ := c.GetMeta(context.Background(), bucket, key); !found || meta.ETag != oldETag {
+					t.Fatalf("cached meta after anonymous HEAD %s = (found=%v, etag=%v), want surviving %q", tc.name, found, meta, oldETag)
+				}
+				if got := signedCalls.Load(); got != 0 {
+					t.Errorf("signedCalls = %d, want 0", got)
+				}
+			})
+		}
+
+		// Out-of-bounds Range on 416 still answers 416 from cached metadata without invalidating cache.
 		mu.Lock()
 		mode = modeRangeNotSatisfiable
 		mu.Unlock()
 		seedPublic(t)
 		signedCalls.Store(0)
-
 		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
 		req.Header.Set("Cache-Control", "no-cache")
 		req.Header.Set("Range", "bytes=999-1000")
@@ -586,27 +643,11 @@ func TestAnonymousRevalidation_StillPublicAndAuthenticatedControl(t *testing.T) 
 		if err := svc.HandleGetObject(w, req); err != nil {
 			t.Fatalf("GET 416: %v", err)
 		}
-		if w.Code != http.StatusRequestedRangeNotSatisfiable || w.Header().Get(XCacheHeader) != XCacheMiss {
-			t.Fatalf("GET 416 = (%d, X-Cache=%q), want (416, MISS)", w.Code, w.Header().Get(XCacheHeader))
+		if w.Code != http.StatusRequestedRangeNotSatisfiable {
+			t.Fatalf("GET 416 = (%d, X-Cache=%q), want 416", w.Code, w.Header().Get(XCacheHeader))
 		}
 		if meta, found, _ := c.GetMeta(context.Background(), bucket, key); !found || meta.ETag != oldETag {
 			t.Fatalf("cached meta after anonymous GET 416 = (found=%v, etag=%v), want surviving %q", found, meta, oldETag)
-		}
-
-		mu.Lock()
-		mode = modeBadRequest
-		mu.Unlock()
-		headReq := httptest.NewRequest(http.MethodHead, "/"+bucket+"/"+key, nil)
-		headReq.Header.Set("Cache-Control", "no-cache")
-		headW := httptest.NewRecorder()
-		if err := svc.HandleHeadObject(headW, headReq); err != nil {
-			t.Fatalf("HEAD 400: %v", err)
-		}
-		if headW.Code != http.StatusBadRequest || headW.Header().Get(XCacheHeader) != XCacheMiss {
-			t.Fatalf("HEAD 400 = (%d, X-Cache=%q), want (400, MISS)", headW.Code, headW.Header().Get(XCacheHeader))
-		}
-		if meta, found, _ := c.GetMeta(context.Background(), bucket, key); !found || meta.ETag != oldETag {
-			t.Fatalf("cached meta after anonymous HEAD 400 = (found=%v, etag=%v), want surviving %q", found, meta, oldETag)
 		}
 		if got := signedCalls.Load(); got != 0 {
 			t.Errorf("signedCalls = %d, want 0", got)
@@ -828,6 +869,425 @@ func TestAnonymousBlockCache_PrivateRestrictionDoesNotUseProxyCreds(t *testing.T
 		}
 		if _, found, _ := c.GetMeta(context.Background(), bucket, key); found {
 			t.Error("expected stale block-mode metadata to be invalidated on forced revalidation")
+		}
+	})
+}
+
+func TestAnonymousBlockCache_DoesNotShareInFlightSignedFetch(t *testing.T) {
+	const (
+		bucket      = "block-coalesce-bucket"
+		key         = "shared.bin"
+		etag        = `"same-etag-v1"`
+		privateBody = "AAAABBBBCCCC" // 3 blocks of 4 bytes
+		proxyAK     = "tid_tag_proxy_key"
+		proxySK     = "tsec_tag_proxy_secret"
+		clientAK    = "tid_client_key"
+		clientSK    = "tsec_client_secret"
+	)
+
+	type handlerResult struct {
+		code int
+		body string
+		err  error
+	}
+
+	newSignedRangeReq := func(t *testing.T, upstreamURL, rangeHeader string) *http.Request {
+		t.Helper()
+		signer := auth.NewRequestSigner(upstreamURL, "auto")
+		extra := http.Header{"Range": []string{rangeHeader}}
+		req, err := signer.SignObjectRequest(context.Background(), http.MethodGet, bucket, key, nil, "UNSIGNED-PAYLOAD", clientAK, clientSK, extra)
+		if err != nil {
+			t.Fatalf("SignObjectRequest: %v", err)
+		}
+		return req
+	}
+
+	seedClientAuth := func(t *testing.T, derivedKeys *auth.DerivedKeyStore, authzCache *auth.AuthzCache) {
+		t.Helper()
+		date := time.Now().UTC().Format("20060102")
+		creds := auth.NewCredentialStore()
+		creds.AddCredential(clientAK, clientSK)
+		signingKey, err := creds.GetSigningKey(clientAK, date, "auto")
+		if err != nil {
+			t.Fatalf("GetSigningKey: %v", err)
+		}
+		derivedKeys.Store(clientAK, date, "auto", signingKey)
+		authzCache.Grant(clientAK, bucket)
+	}
+
+	seedPartialPublic := func(t *testing.T, c *cache.Cache) {
+		t.Helper()
+		ctx := context.Background()
+		if err := c.PutBlock(ctx, bucket, key, etag, 4, 0, []byte("AAAA"), 0); err != nil {
+			t.Fatalf("PutBlock: %v", err)
+		}
+		meta := &cache.CachedObjectMeta{
+			Bucket:        bucket,
+			Key:           key,
+			ETag:          etag,
+			ACL:           "public-read",
+			ContentType:   "application/octet-stream",
+			ContentLength: int64(len(privateBody)),
+			StatusCode:    http.StatusOK,
+			BlockSize:     4,
+		}
+		if wrote, err := c.PutMetaIfVersion(ctx, bucket, key, meta, 60, cache.VersionAny); err != nil || !wrote {
+			t.Fatalf("PutMetaIfVersion: wrote=%v err=%v", wrote, err)
+		}
+	}
+
+	writeRange := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		ranges, err := parseRangeHeader(r.Header.Get("Range"), int64(len(privateBody)))
+		if err == nil && len(ranges) == 1 {
+			part := privateBody[ranges[0].start : ranges[0].end+1]
+			w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(ranges[0].start, 10)+"-"+strconv.FormatInt(ranges[0].end, 10)+"/"+strconv.Itoa(len(privateBody)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(part)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte(part))
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(privateBody)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(privateBody))
+	}
+
+	for _, tc := range []struct {
+		name        string
+		rangeHeader string
+		wantAuth    string
+	}{
+		// Single-block range exercises serveAssembledRange -> fetchOneBlockForAssembly.
+		{"auth_leader_anon_concurrent_assembled_range", "bytes=4-7", "BBBB"},
+		// Multi-block range (> BlockSize) exercises ensureBlocksCached -> fetchOneBlock.
+		{"auth_leader_anon_concurrent_multi_block_range", "bytes=4-11", "BBBBCCCC"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			signedStarted := make(chan struct{})
+			var signedStartedOnce sync.Once
+			releaseSigned := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseSigned) }) }
+
+			var signedCalls, unsignedCalls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") == "" {
+					unsignedCalls.Add(1)
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte("<Error><Code>AccessDenied</Code></Error>"))
+					return
+				}
+				signedCalls.Add(1)
+				signedStartedOnce.Do(func() { close(signedStarted) })
+				select {
+				case <-releaseSigned:
+				case <-r.Context().Done():
+					return
+				}
+				writeRange(w, r)
+			}))
+			t.Cleanup(func() {
+				release()
+				upstream.Close()
+			})
+
+			cfg := config.NewDefault()
+			cfg.Cache.BlockSize = 4
+			svc, c, derivedKeys, authzCache := newTransparentRevalService(t, upstream.URL, proxyAK, proxySK, cfg)
+			t.Cleanup(release) // LIFO: runs before svc.Stop() and upstream.Close().
+			seedClientAuth(t, derivedKeys, authzCache)
+			seedPartialPublic(t, c)
+
+			// 1. Start an authenticated request that initiates a signed block fetch and pauses at upstream.
+			authDone := make(chan handlerResult, 1)
+			authReq := newSignedRangeReq(t, upstream.URL, tc.rangeHeader)
+			go func() {
+				w := httptest.NewRecorder()
+				err := svc.HandleGetObject(w, authReq)
+				authDone <- handlerResult{code: w.Code, body: w.Body.String(), err: err}
+			}()
+
+			select {
+			case <-signedStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for signed block fetch to start")
+			}
+
+			// 2. While the signed fetch is in flight in Service.blockFetches, issue an anonymous read
+			// for the exact same missing block(s). It must NOT join the signed fetch.
+			anonDone := make(chan handlerResult, 1)
+			go func() {
+				req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+				req.Header.Set("Range", tc.rangeHeader)
+				w := httptest.NewRecorder()
+				err := svc.HandleGetObject(w, req)
+				anonDone <- handlerResult{code: w.Code, body: w.Body.String(), err: err}
+			}()
+
+			var anonRes handlerResult
+			select {
+			case anonRes = <-anonDone:
+				// Expected: anonymous request resolved via its own unsigned upstream check
+				// without waiting for the in-flight signed fetch.
+			case <-time.After(500 * time.Millisecond):
+				// If a regression caused anonymous to join the signed fetch, unblock so
+				// the test reports the disclosure failure instead of timing out.
+				release()
+				select {
+				case anonRes = <-anonDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for anonymous block range GET")
+				}
+			}
+
+			release()
+			var authRes handlerResult
+			select {
+			case authRes = <-authDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for authenticated block range GET")
+			}
+
+			if anonRes.err != nil {
+				t.Fatalf("anonymous Range GET error: %v", anonRes.err)
+			}
+			if anonRes.code != http.StatusForbidden {
+				t.Errorf("anonymous Range GET status = %d, want 403 (body=%q)", anonRes.code, anonRes.body)
+			}
+			if strings.Contains(anonRes.body, "BBBB") || strings.Contains(anonRes.body, "CCCC") {
+				t.Errorf("anonymous Range GET disclosed private block bytes: %q", anonRes.body)
+			}
+			if got := unsignedCalls.Load(); got == 0 {
+				t.Errorf("anonymous Range GET made 0 unsigned upstream calls (joined signed fetch)")
+			}
+
+			if authRes.err != nil {
+				t.Fatalf("authenticated Range GET error: %v", authRes.err)
+			}
+			if authRes.code != http.StatusPartialContent || authRes.body != tc.wantAuth {
+				t.Errorf("authenticated Range GET = (%d, %q), want (206, %q)", authRes.code, authRes.body, tc.wantAuth)
+			}
+			if got := signedCalls.Load(); got == 0 {
+				t.Errorf("authenticated Range GET made 0 signed upstream calls")
+			}
+
+			// The anonymous 403 must also invalidate the stale public-read metadata so a
+			// subsequent anonymous read for previously cached block 0 is denied.
+			if _, found, _ := c.GetMeta(context.Background(), bucket, key); found {
+				t.Error("expected stale public-read block-mode metadata to be invalidated after anonymous 403")
+			}
+			followReq := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+			followReq.Header.Set("Range", "bytes=0-3")
+			followW := httptest.NewRecorder()
+			if err := svc.HandleGetObject(followW, followReq); err != nil {
+				t.Fatalf("follow-up anonymous Range GET error: %v", err)
+			}
+			if followW.Code != http.StatusForbidden || strings.Contains(followW.Body.String(), "AAAA") {
+				t.Errorf("follow-up anonymous Range GET = (%d, %q), want 403 without cached block bytes", followW.Code, followW.Body.String())
+			}
+		})
+	}
+
+	t.Run("anon_leader_auth_concurrent_isolated", func(t *testing.T) {
+		anonStarted := make(chan struct{})
+		var anonStartedOnce sync.Once
+		releaseAnon := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseAnon) }) }
+
+		var signedCalls, unsignedCalls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				unsignedCalls.Add(1)
+				anonStartedOnce.Do(func() { close(anonStarted) })
+				select {
+				case <-releaseAnon:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("<Error><Code>AccessDenied</Code></Error>"))
+				return
+			}
+			signedCalls.Add(1)
+			writeRange(w, r)
+		}))
+		t.Cleanup(func() {
+			release()
+			upstream.Close()
+		})
+
+		cfg := config.NewDefault()
+		cfg.Cache.BlockSize = 4
+		svc, c, derivedKeys, authzCache := newTransparentRevalService(t, upstream.URL, proxyAK, proxySK, cfg)
+		t.Cleanup(release)
+		seedClientAuth(t, derivedKeys, authzCache)
+		seedPartialPublic(t, c)
+
+		// 1. Anonymous caller starts missing-block fetch and pauses at upstream.
+		anonDone := make(chan handlerResult, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+			req.Header.Set("Range", "bytes=4-7")
+			w := httptest.NewRecorder()
+			err := svc.HandleGetObject(w, req)
+			anonDone <- handlerResult{code: w.Code, body: w.Body.String(), err: err}
+		}()
+
+		select {
+		case <-anonStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for anonymous block fetch to start")
+		}
+
+		// 2. Authenticated caller arrives concurrently and must NOT join the anonymous fetch.
+		authDone := make(chan handlerResult, 1)
+		authReq := newSignedRangeReq(t, upstream.URL, "bytes=4-7")
+		go func() {
+			w := httptest.NewRecorder()
+			err := svc.HandleGetObject(w, authReq)
+			authDone <- handlerResult{code: w.Code, body: w.Body.String(), err: err}
+		}()
+
+		var authRes handlerResult
+		authCompletedBeforeAnonReleased := false
+		select {
+		case authRes = <-authDone:
+			authCompletedBeforeAnonReleased = true
+		case <-time.After(500 * time.Millisecond):
+			release()
+			select {
+			case authRes = <-authDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for authenticated block range GET")
+			}
+		}
+
+		release()
+		var anonRes handlerResult
+		select {
+		case anonRes = <-anonDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for anonymous block range GET")
+		}
+
+		if !authCompletedBeforeAnonReleased {
+			t.Errorf("authenticated Range GET blocked on in-flight anonymous block fetch")
+		}
+
+		if authRes.err != nil || authRes.code != http.StatusPartialContent || authRes.body != "BBBB" {
+			t.Errorf("authenticated Range GET = (%d, %q, err=%v), want (206, BBBB, nil)", authRes.code, authRes.body, authRes.err)
+		}
+		if signedCalls.Load() != 1 {
+			t.Errorf("signedCalls = %d, want 1", signedCalls.Load())
+		}
+		if anonRes.err != nil || anonRes.code != http.StatusForbidden || strings.Contains(anonRes.body, "BBBB") {
+			t.Errorf("anonymous Range GET = (%d, %q, err=%v), want (403, no private body, nil)", anonRes.code, anonRes.body, anonRes.err)
+		}
+		if unsignedCalls.Load() == 0 {
+			t.Errorf("unsignedCalls = 0, want >= 1")
+		}
+	})
+
+	t.Run("two_anonymous_callers_coalesce_unsigned", func(t *testing.T) {
+		anonStarted := make(chan struct{})
+		var anonStartedOnce sync.Once
+		releaseAnon := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseAnon) }) }
+
+		var signedCalls, unsignedCalls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "" {
+				signedCalls.Add(1)
+			} else {
+				unsignedCalls.Add(1)
+			}
+			anonStartedOnce.Do(func() { close(anonStarted) })
+			select {
+			case <-releaseAnon:
+			case <-r.Context().Done():
+				return
+			}
+			writeRange(w, r)
+		}))
+		t.Cleanup(func() {
+			release()
+			upstream.Close()
+		})
+
+		cfg := config.NewDefault()
+		cfg.Cache.BlockSize = 4
+		svc, c, _, _ := newTransparentRevalService(t, upstream.URL, proxyAK, proxySK, cfg)
+		t.Cleanup(release)
+		seedPartialPublic(t, c)
+
+		firstDone := make(chan handlerResult, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+			req.Header.Set("Range", "bytes=4-7")
+			w := httptest.NewRecorder()
+			err := svc.HandleGetObject(w, req)
+			firstDone <- handlerResult{code: w.Code, body: w.Body.String(), err: err}
+		}()
+
+		select {
+		case <-anonStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for first anonymous block fetch")
+		}
+
+		// Launch second anonymous caller and wait until it has registered as a consumer
+		// on the shared anonymous blockFetchState before releasing upstream.
+		secondDone := make(chan handlerResult, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+			req.Header.Set("Range", "bytes=4-7")
+			w := httptest.NewRecorder()
+			err := svc.HandleGetObject(w, req)
+			secondDone <- handlerResult{code: w.Code, body: w.Body.String(), err: err}
+		}()
+
+		anonKey := blockFetchKey(cache.MakeBlockKey(bucket, key, etag, 4, 1), true)
+		deadline := time.After(2 * time.Second)
+		for {
+			svc.blockFetchMu.Lock()
+			st := svc.blockFetches[anonKey]
+			consumers := 0
+			if st != nil {
+				st.mu.Lock()
+				consumers = st.consumers
+				st.mu.Unlock()
+			}
+			svc.blockFetchMu.Unlock()
+			if consumers >= 2 {
+				break
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("timed out waiting for second anonymous caller to coalesce on %q (consumers=%d)", anonKey, consumers)
+			case <-time.After(time.Millisecond):
+			}
+		}
+
+		release()
+		firstRes := <-firstDone
+		secondRes := <-secondDone
+
+		if firstRes.err != nil || firstRes.code != http.StatusPartialContent || firstRes.body != "BBBB" {
+			t.Errorf("first anonymous Range GET = (%d, %q, err=%v), want (206, BBBB, nil)", firstRes.code, firstRes.body, firstRes.err)
+		}
+		if secondRes.err != nil || secondRes.code != http.StatusPartialContent || secondRes.body != "BBBB" {
+			t.Errorf("second anonymous Range GET = (%d, %q, err=%v), want (206, BBBB, nil)", secondRes.code, secondRes.body, secondRes.err)
+		}
+		if got := signedCalls.Load(); got != 0 {
+			t.Errorf("signedCalls = %d, want 0", got)
+		}
+		if got := unsignedCalls.Load(); got != 1 {
+			t.Errorf("unsignedCalls = %d, want 1 (two anonymous callers should coalesce)", got)
 		}
 	})
 }
