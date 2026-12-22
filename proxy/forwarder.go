@@ -69,12 +69,16 @@ type RequestForwarder interface {
 	// DoConditionalGetRequest executes a conditional GET for cache revalidation.
 	// Sends If-None-Match and/or If-Modified-Since headers.
 	// If rangeHeader is non-empty, includes a Range header (for range+revalidation).
+	// When accessKey and secretKey are both empty, the request is sent unsigned so
+	// upstream evaluates anonymous access; otherwise it is signed with SigV4.
 	// Returns 304 if unchanged, 200/206 with body if changed.
 	// Caller is responsible for closing the response body.
 	DoConditionalGetRequest(ctx context.Context, bucket, key, accessKey, secretKey, etag string, lastModified int64, rangeHeader string) (*http.Response, error)
 
 	// DoConditionalHeadRequest executes a conditional HEAD for cache revalidation of HEAD requests.
 	// Sends If-None-Match and/or If-Modified-Since headers.
+	// When accessKey and secretKey are both empty, the request is sent unsigned so
+	// upstream evaluates anonymous access; otherwise it is signed with SigV4.
 	// Returns 304 if unchanged, 200 with headers only if changed (no body).
 	// Caller is responsible for closing the response body.
 	DoConditionalHeadRequest(ctx context.Context, bucket, key, accessKey, secretKey, etag string, lastModified int64) (*http.Response, error)
@@ -441,7 +445,9 @@ func (b *baseForwarder) DoConditionalHeadRequest(ctx context.Context, bucket, ke
 
 // doConditionalRequest is the shared implementation for conditional GET/HEAD requests.
 // Sends If-None-Match and/or If-Modified-Since headers for cache revalidation.
-// Uses standard SigV4 signing because these are synthetic requests initiated by TAG.
+// When accessKey and secretKey are both empty, executes an unsigned request via
+// anonymousObjectURL (matching DoAnonymousFullObjectRequest) so upstream enforces
+// anonymous public-access rules. Otherwise uses standard SigV4 signing.
 func (b *baseForwarder) doConditionalRequest(ctx context.Context, method, bucket, key, accessKey, secretKey, etag string, lastModified int64, rangeHeader string) (*http.Response, error) {
 	extraHeaders := http.Header{}
 	if etag != "" {
@@ -455,10 +461,31 @@ func (b *baseForwarder) doConditionalRequest(ctx context.Context, method, bucket
 		extraHeaders.Set("Range", rangeHeader)
 	}
 
-	// SignObjectRequest takes the key literally — see DoObjectDeleteRequest.
-	fwdReq, err := b.signer.SignObjectRequest(ctx, method, bucket, key, nil, "UNSIGNED-PAYLOAD", accessKey, secretKey, extraHeaders)
-	if err != nil {
-		return nil, err
+	var (
+		fwdReq *http.Request
+		err    error
+	)
+	if accessKey == "" && secretKey == "" {
+		fullURL := anonymousObjectURL(b.signer.Endpoint(), bucket, key)
+		if fullURL == "" {
+			return nil, errors.New("failed to build anonymous request URL")
+		}
+		fwdReq, err = http.NewRequestWithContext(ctx, method, fullURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		fwdReq.Header.Set("Host", fwdReq.URL.Host)
+		for k, vals := range extraHeaders {
+			fwdReq.Header[k] = vals
+		}
+	} else if accessKey == "" || secretKey == "" {
+		return nil, errors.New("incomplete credentials for conditional request")
+	} else {
+		// SignObjectRequest takes the key literally — see DoObjectDeleteRequest.
+		fwdReq, err = b.signer.SignObjectRequest(ctx, method, bucket, key, nil, "UNSIGNED-PAYLOAD", accessKey, secretKey, extraHeaders)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	upstreamStart := time.Now()
@@ -468,6 +495,7 @@ func (b *baseForwarder) doConditionalRequest(ctx context.Context, method, bucket
 		log.Error().Err(err).Str("bucket", bucket).Str("key", key).Msgf("Conditional %s failed", method)
 		return nil, err
 	}
+	resp.Header.Del(signingKeysHeader)
 
 	return resp, nil
 }

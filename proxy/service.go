@@ -928,6 +928,10 @@ func (s *Service) HandleHeadObject(w http.ResponseWriter, r *http.Request) error
 	// Try to serve from cached metadata (no body needed)
 	// Anonymous requests can also read from cache if the object's ACL is public-read.
 	isAnonymous := isAnonymousRequest(r, result, err)
+	if isAnonymous {
+		// Never carry TAG's privileged proxy credentials into anonymous HEAD revalidation.
+		accessKey, secretKey = "", ""
+	}
 
 	if (result == AuthValidated || isAnonymous) && !bypassCache && s.cache.IsEnabled() {
 		meta, found, cacheErr := s.cache.GetMeta(ctx, bucket, key)
