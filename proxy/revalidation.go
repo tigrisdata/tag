@@ -18,12 +18,13 @@ import (
 
 // revalidateAndServe sends a conditional GET to upstream and serves the result.
 // Supports both full-object and range requests. For range requests, the Range header
-// is included in the conditional GET so upstream returns 304 or 206.
+// is included in the conditional GET so upstream returns 304, 206, or 416.
 // On 304 Not Modified: answers matching client validators without a body, or
 // serves the cached body/range when its ETag is unchanged; otherwise it forwards
 // the original request before committing a response.
 // On 200/206 (changed): evaluates client validators against the new representation,
 // then streams its body as needed while preserving cache update/rewarm work.
+// On 416 (range request): relays upstream's 416 directly without invalidating cached metadata.
 // On error: serves stale data from cache as fallback, including client conditionals.
 func (s *Service) revalidateAndServe(
 	ctx context.Context,
@@ -86,6 +87,16 @@ func (s *Service) revalidateAndServe(
 	case http.StatusPartialContent:
 		// Range response — object changed, upstream returned only the requested range
 		return s.handleRevalidation206Range(ctx, w, r, bucket, key, accessKey, secretKey, meta.ETag, resp, start)
+	case http.StatusRequestedRangeNotSatisfiable:
+		if rangeHeader != "" {
+			// Upstream confirmed the requested range cannot be satisfied against
+			// the current object (for example, the object shrank after caching).
+			// Relay upstream's 416 directly instead of serving a stale 206 or 304
+			// from cached metadata, while keeping metadata intact so out-of-bounds
+			// ranges cannot evict valid entries.
+			return s.relayRevalidationGetResponse(w, resp, start)
+		}
+		fallthrough
 	default:
 		// For anonymous revalidation, an authoritative access/existence denial
 		// (401/403/404/410) must be returned directly: never serve stale
@@ -93,13 +104,7 @@ func (s *Service) revalidateAndServe(
 		// fall through to the stale-cache fallback below.
 		if anonymous && isAnonymousRevalidationDenial(resp.StatusCode) {
 			s.invalidateStaleMeta(bucket, key, meta.ETag)
-			copyHeaders(w.Header(), resp.Header)
-			writeCacheStatus(w, XCacheMiss)
-			w.WriteHeader(resp.StatusCode)
-			n, copyErr := io.Copy(w, resp.Body)
-			metrics.BytesTransferred.WithLabelValues("out").Add(float64(n))
-			metrics.RecordRequestResult("GetObject", metrics.SourceUpstream, copyErr, time.Since(start).Seconds())
-			return copyErr
+			return s.relayRevalidationGetResponse(w, resp, start)
 		}
 		// Unexpected status (4xx, 5xx) — drain body for connection reuse, serve stale
 		io.Copy(io.Discard, resp.Body)
@@ -116,6 +121,18 @@ func (s *Service) revalidateAndServe(
 		}
 		return s.forwardAfterCacheMiss(ctx, w, r, bucket, key, meta.ETag, staleErr, start)
 	}
+}
+
+// relayRevalidationGetResponse forwards an authoritative non-2xx upstream
+// revalidation response directly to the client with X-Cache: MISS.
+func (s *Service) relayRevalidationGetResponse(w http.ResponseWriter, resp *http.Response, start time.Time) error {
+	copyHeaders(w.Header(), resp.Header)
+	writeCacheStatus(w, XCacheMiss)
+	w.WriteHeader(resp.StatusCode)
+	n, copyErr := io.Copy(w, resp.Body)
+	metrics.BytesTransferred.WithLabelValues("out").Add(float64(n))
+	metrics.RecordRequestResult("GetObject", metrics.SourceUpstream, copyErr, time.Since(start).Seconds())
+	return copyErr
 }
 
 // forwardAfterCacheMiss fetches the original request when a revalidation or

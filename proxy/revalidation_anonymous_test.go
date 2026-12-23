@@ -285,7 +285,14 @@ func TestAnonymousRevalidation_StillPublicAndAuthenticatedControl(t *testing.T) 
 			w.WriteHeader(http.StatusRequestTimeout)
 			return
 		case modeRangeNotSatisfiable:
+			w.Header().Set("Content-Range", "bytes */4")
+			w.Header().Set("Content-Type", "application/xml")
+			body := "<Error><Code>InvalidRange</Code></Error>"
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte(body))
+			}
 			return
 		case modeUpdatedPublicExplicitACL:
 			w.Header().Set("ETag", newETag)
@@ -630,28 +637,111 @@ func TestAnonymousRevalidation_StillPublicAndAuthenticatedControl(t *testing.T) 
 			})
 		}
 
-		// Out-of-bounds Range on 416 still answers 416 from cached metadata without invalidating cache.
-		mu.Lock()
-		mode = modeRangeNotSatisfiable
-		mu.Unlock()
-		seedPublic(t)
-		signedCalls.Store(0)
-		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
-		req.Header.Set("Cache-Control", "no-cache")
-		req.Header.Set("Range", "bytes=999-1000")
-		w := httptest.NewRecorder()
-		if err := svc.HandleGetObject(w, req); err != nil {
-			t.Fatalf("GET 416: %v", err)
-		}
-		if w.Code != http.StatusRequestedRangeNotSatisfiable {
-			t.Fatalf("GET 416 = (%d, X-Cache=%q), want 416", w.Code, w.Header().Get(XCacheHeader))
-		}
-		if meta, found, _ := c.GetMeta(context.Background(), bucket, key); !found || meta.ETag != oldETag {
-			t.Fatalf("cached meta after anonymous GET 416 = (found=%v, etag=%v), want surviving %q", found, meta, oldETag)
-		}
-		if got := signedCalls.Load(); got != 0 {
-			t.Errorf("signedCalls = %d, want 0", got)
-		}
+		// Range revalidation returning 416 (for example, object shrank after caching so a range
+		// valid against old cached length is now out of bounds upstream) must relay upstream's
+		// 416 directly instead of serving a stale 206 or 304, while preserving cached metadata.
+		t.Run("range_revalidation_416_relays_upstream_without_serving_stale", func(t *testing.T) {
+			mu.Lock()
+			mode = modeRangeNotSatisfiable
+			mu.Unlock()
+			seedPublic(t)
+
+			// 1. Anonymous Range valid against old 15-byte cached entry ("old-public-body"),
+			// but out of bounds against new 4-byte upstream object.
+			signedCalls.Store(0)
+			req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+			req.Header.Set("Cache-Control", "no-cache")
+			req.Header.Set("Range", "bytes=5-9")
+			w := httptest.NewRecorder()
+			if err := svc.HandleGetObject(w, req); err != nil {
+				t.Fatalf("GET 416 shrunk range: %v", err)
+			}
+			if w.Code != http.StatusRequestedRangeNotSatisfiable ||
+				w.Header().Get("Content-Range") != "bytes */4" ||
+				w.Header().Get(XCacheHeader) != XCacheMiss ||
+				!strings.Contains(w.Body.String(), "InvalidRange") ||
+				strings.Contains(w.Body.String(), oldBody[5:10]) {
+				t.Fatalf("GET 416 shrunk range = (%d, Content-Range=%q, X-Cache=%q, body=%q), want (416, bytes */4, MISS, InvalidRange)",
+					w.Code, w.Header().Get("Content-Range"), w.Header().Get(XCacheHeader), w.Body.String())
+			}
+			if meta, found, _ := c.GetMeta(context.Background(), bucket, key); !found || meta.ETag != oldETag {
+				t.Fatalf("cached meta after GET 416 = (found=%v, etag=%v), want surviving %q", found, meta, oldETag)
+			}
+			if got := signedCalls.Load(); got != 0 {
+				t.Errorf("signedCalls = %d, want 0", got)
+			}
+
+			// 2. Anonymous Range + If-None-Match matching stale ETag must also relay 416, not stale 304.
+			signedCalls.Store(0)
+			condReq := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+			condReq.Header.Set("Cache-Control", "no-cache")
+			condReq.Header.Set("Range", "bytes=5-9")
+			condReq.Header.Set("If-None-Match", oldETag)
+			condW := httptest.NewRecorder()
+			if err := svc.HandleGetObject(condW, condReq); err != nil {
+				t.Fatalf("conditional GET 416: %v", err)
+			}
+			if condW.Code != http.StatusRequestedRangeNotSatisfiable ||
+				condW.Header().Get("Content-Range") != "bytes */4" ||
+				condW.Header().Get(XCacheHeader) != XCacheMiss {
+				t.Fatalf("conditional GET 416 = (%d, Content-Range=%q, X-Cache=%q), want (416, bytes */4, MISS)",
+					condW.Code, condW.Header().Get("Content-Range"), condW.Header().Get(XCacheHeader))
+			}
+			if got := signedCalls.Load(); got != 0 {
+				t.Errorf("signedCalls = %d, want 0", got)
+			}
+
+			// 3. Authenticated Range revalidation returning 416 also relays upstream 416 without serving stale.
+			now := time.Now().UTC()
+			date := now.Format("20060102")
+			creds := auth.NewCredentialStore()
+			creds.AddCredential(clientAK, clientSK)
+			signingKey, err := creds.GetSigningKey(clientAK, date, "auto")
+			if err != nil {
+				t.Fatalf("GetSigningKey: %v", err)
+			}
+			derivedKeys.Store(clientAK, date, "auto", signingKey)
+			authzCache.Grant(clientAK, bucket)
+
+			signedCalls.Store(0)
+			signer := auth.NewRequestSigner(upstream.URL, "auto")
+			authReq, err := signer.SignObjectRequest(context.Background(), http.MethodGet, bucket, key, nil, "UNSIGNED-PAYLOAD", clientAK, clientSK, http.Header{
+				"Cache-Control": []string{"no-cache"},
+				"Range":         []string{"bytes=5-9"},
+			})
+			if err != nil {
+				t.Fatalf("SignObjectRequest 416: %v", err)
+			}
+			authW := httptest.NewRecorder()
+			if err := svc.HandleGetObject(authW, authReq); err != nil {
+				t.Fatalf("authenticated GET 416: %v", err)
+			}
+			if authW.Code != http.StatusRequestedRangeNotSatisfiable ||
+				authW.Header().Get("Content-Range") != "bytes */4" ||
+				authW.Header().Get(XCacheHeader) != XCacheMiss {
+				t.Fatalf("authenticated GET 416 = (%d, Content-Range=%q, X-Cache=%q), want (416, bytes */4, MISS)",
+					authW.Code, authW.Header().Get("Content-Range"), authW.Header().Get(XCacheHeader))
+			}
+			if got := signedCalls.Load(); got != 1 {
+				t.Errorf("authenticated signedCalls = %d, want 1", got)
+			}
+
+			// 4. Unexpected 416 on a non-range GET still falls back to stale cache.
+			signedCalls.Store(0)
+			nonRangeReq := httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil)
+			nonRangeReq.Header.Set("Cache-Control", "no-cache")
+			nonRangeW := httptest.NewRecorder()
+			if err := svc.HandleGetObject(nonRangeW, nonRangeReq); err != nil {
+				t.Fatalf("non-range GET on unexpected 416: %v", err)
+			}
+			if nonRangeW.Code != http.StatusOK || nonRangeW.Body.String() != oldBody || nonRangeW.Header().Get(XCacheHeader) != XCacheHit {
+				t.Fatalf("non-range GET on unexpected 416 = (%d, %q, X-Cache=%q), want stale (200, %q, HIT)",
+					nonRangeW.Code, nonRangeW.Body.String(), nonRangeW.Header().Get(XCacheHeader), oldBody)
+			}
+			if got := signedCalls.Load(); got != 0 {
+				t.Errorf("signedCalls = %d, want 0", got)
+			}
+		})
 	})
 
 	t.Run("authenticated_control_still_uses_proxy_creds", func(t *testing.T) {
