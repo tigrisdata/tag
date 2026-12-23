@@ -141,7 +141,6 @@ func newTieredPayloadHashFixture(t *testing.T, flavor payloadHashTestFlavor) *ti
 		derivedKeys.Store(payloadHashTestAccessKey, date, payloadHashTestRegion, key)
 		authorization := auth.NewAuthzCache(auth.DefaultAuthzCacheTTL)
 		authorization.Grant(payloadHashTestAccessKey, payloadHashTestBucket)
-		authorization.GrantOperation(payloadHashTestAccessKey, payloadHashTestBucket, auth.AuthzWrite)
 		forwarder = NewForwarder(credentials, upstream.URL, payloadHashTestRegion, 10,
 			auth.NewProxySigner("tag-proxy-access-key", "tag-proxy-secret-key"),
 			&LocalAuthConfig{
@@ -276,7 +275,24 @@ func requireEnginePutCapacityReleased(t *testing.T, service *Service) {
 }
 
 func TestTieredLocalPayloadHashIntegrity(t *testing.T) {
-	for _, flavor := range []payloadHashTestFlavor{payloadHashSigningFlavor, payloadHashTransparentFlavor} {
+	t.Run(string(payloadHashTransparentFlavor), func(t *testing.T) {
+		fixture := newTieredPayloadHashFixture(t, payloadHashTransparentFlavor)
+		body := []byte("transparent put")
+		r := fixture.signedRequest(t, http.MethodPut, "new-key", body, payloadSHA256(body), "")
+		result, _, _, err := fixture.forwarder.ValidateAndGetCredentials(r)
+		if err != nil || result != AuthNotValidated {
+			t.Fatalf("transparent PUT ValidateAndGetCredentials = (%v, %v), want (AuthNotValidated, nil)", result, err)
+		}
+		w := httptest.NewRecorder()
+		if err := fixture.service.HandlePutObject(w, r); err != nil {
+			t.Fatalf("transparent HandlePutObject: %v", err)
+		}
+		if fixture.forwards.Load() != 1 {
+			t.Fatalf("transparent PUT upstream forwards = %d, want 1", fixture.forwards.Load())
+		}
+	})
+
+	for _, flavor := range []payloadHashTestFlavor{payloadHashSigningFlavor} {
 		t.Run(string(flavor), func(t *testing.T) {
 			fixture := newTieredPayloadHashFixture(t, flavor)
 			trustedBody := []byte("trusted body")

@@ -87,7 +87,6 @@ func newTieredConditionFixture(t *testing.T, transparent bool) *tieredConditionF
 		keys.Store(signingMetadataAccessKey, date, signingMetadataRegion, key)
 		authz := auth.NewAuthzCache(auth.DefaultAuthzCacheTTL)
 		authz.Grant(signingMetadataAccessKey, signingMetadataBucket)
-		authz.GrantOperation(signingMetadataAccessKey, signingMetadataBucket, auth.AuthzWrite)
 		localAuth = &proxy.LocalAuthConfig{DerivedKeyStore: keys, Validator: auth.NewRequestValidator(keys), AuthzCache: authz}
 		proxySigner = auth.NewProxySigner("proxy-access-key", "proxy-secret-key")
 	}
@@ -138,65 +137,83 @@ func (f *tieredConditionFixture) seed(t *testing.T, key string) (string, uint64)
 }
 
 func TestTieredPutRepeatedConditions(t *testing.T) {
-	for _, flavor := range []string{"signing", "transparent"} {
-		t.Run(flavor, func(t *testing.T) {
-			f := newTieredConditionFixture(t, flavor == "transparent")
-			for _, tc := range []struct {
-				name, header, leading string
-				miss                  bool
-				weak                  bool
-				accept                bool
-			}{
-				{name: "match later", header: "If-Match", leading: `"different"`, accept: true},
-				{name: "none match later", header: "If-None-Match", leading: `"different"`},
-				{name: "no match", header: "If-Match", leading: `"different"`, miss: true},
-				{name: "no match permits replacement", header: "If-None-Match", leading: `"different"`, miss: true, accept: true},
-				{name: "match empty first", header: "If-Match", accept: true},
-				{name: "none match empty first", header: "If-None-Match"},
-				{name: "weak match later", header: "If-Match", leading: `"different"`, weak: true},
-				{name: "weak none match later", header: "If-None-Match", leading: `"different"`, weak: true},
-				{name: "match after quoted comma", header: "If-Match", leading: `"other,tag"`, accept: true},
-				{name: "none match after quoted comma", header: "If-None-Match", leading: `"other,tag"`},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					for _, form := range []string{"joined", "repeated", "reversed", "middle"} {
-						t.Run(form, func(t *testing.T) {
-							key := strings.ReplaceAll(tc.name, " ", "-") + "-" + form
-							etag, version := f.seed(t, key)
-							if tc.miss {
-								etag = `"other,*,tag"`
-							}
-							if tc.weak {
-								etag = "W/" + etag
-							}
-							values := []string{tc.leading, etag}
-							switch form {
-							case "reversed":
-								values = []string{etag, tc.leading}
-							case "middle":
-								values = []string{tc.leading, `"other"`, etag, `"last"`}
-							case "joined":
-								values = []string{strings.Join(values, ",")}
-							}
-							w, read := f.request(t, http.MethodPut, key, "new body", tc.header, values)
-							meta, nextVersion, found, err := f.store.GetMetaWithVersion(t.Context(), signingMetadataBucket, key)
-							if err != nil || !found || meta == nil {
-								t.Fatalf("read metadata after PUT: found=%v err=%v", found, err)
-							}
-							get, _ := f.request(t, http.MethodGet, key, "", "", nil)
-							wantStatus, wantRead, wantBody := http.StatusPreconditionFailed, 0, "old body"
-							if tc.accept {
-								wantStatus, wantRead, wantBody = http.StatusOK, len("new body"), "new body"
-							}
-							if w.Code != wantStatus || read != wantRead || (nextVersion != version) != tc.accept || meta.BodyUpstream || get.Code != http.StatusOK || get.Body.String() != wantBody || f.forwards.Load() != 0 {
-								t.Errorf("conditional PUT: status=%d body bytes read=%d metadata changed=%v upstream tier=%v forwards=%d GET=(%d, %q); want status=%d read=%d changed=%v local GET=(200, %q); response=%s", w.Code, read, nextVersion != version, meta.BodyUpstream, f.forwards.Load(), get.Code, get.Body.String(), wantStatus, wantRead, tc.accept, wantBody, w.Body.String())
-							}
-						})
-					}
-				})
-			}
-		})
-	}
+	t.Run("signing", func(t *testing.T) {
+		f := newTieredConditionFixture(t, false)
+		for _, tc := range []struct {
+			name, header, leading string
+			miss                  bool
+			weak                  bool
+			accept                bool
+		}{
+			{name: "match later", header: "If-Match", leading: `"different"`, accept: true},
+			{name: "none match later", header: "If-None-Match", leading: `"different"`},
+			{name: "no match", header: "If-Match", leading: `"different"`, miss: true},
+			{name: "no match permits replacement", header: "If-None-Match", leading: `"different"`, miss: true, accept: true},
+			{name: "match empty first", header: "If-Match", accept: true},
+			{name: "none match empty first", header: "If-None-Match"},
+			{name: "weak match later", header: "If-Match", leading: `"different"`, weak: true},
+			{name: "weak none match later", header: "If-None-Match", leading: `"different"`, weak: true},
+			{name: "match after quoted comma", header: "If-Match", leading: `"other,tag"`, accept: true},
+			{name: "none match after quoted comma", header: "If-None-Match", leading: `"other,tag"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, form := range []string{"joined", "repeated", "reversed", "middle"} {
+					t.Run(form, func(t *testing.T) {
+						key := strings.ReplaceAll(tc.name, " ", "-") + "-" + form
+						etag, version := f.seed(t, key)
+						if tc.miss {
+							etag = `"other,*,tag"`
+						}
+						if tc.weak {
+							etag = "W/" + etag
+						}
+						values := []string{tc.leading, etag}
+						switch form {
+						case "reversed":
+							values = []string{etag, tc.leading}
+						case "middle":
+							values = []string{tc.leading, `"other"`, etag, `"last"`}
+						case "joined":
+							values = []string{strings.Join(values, ",")}
+						}
+						w, read := f.request(t, http.MethodPut, key, "new body", tc.header, values)
+						meta, nextVersion, found, err := f.store.GetMetaWithVersion(t.Context(), signingMetadataBucket, key)
+						if err != nil || !found || meta == nil {
+							t.Fatalf("read metadata after PUT: found=%v err=%v", found, err)
+						}
+						get, _ := f.request(t, http.MethodGet, key, "", "", nil)
+						wantStatus, wantRead, wantBody := http.StatusPreconditionFailed, 0, "old body"
+						if tc.accept {
+							wantStatus, wantRead, wantBody = http.StatusOK, len("new body"), "new body"
+						}
+						if w.Code != wantStatus || read != wantRead || (nextVersion != version) != tc.accept || meta.BodyUpstream || get.Code != http.StatusOK || get.Body.String() != wantBody || f.forwards.Load() != 0 {
+							t.Errorf("conditional PUT: status=%d body bytes read=%d metadata changed=%v upstream tier=%v forwards=%d GET=(%d, %q); want status=%d read=%d changed=%v local GET=(200, %q); response=%s", w.Code, read, nextVersion != version, meta.BodyUpstream, f.forwards.Load(), get.Code, get.Body.String(), wantStatus, wantRead, tc.accept, wantBody, w.Body.String())
+						}
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("transparent_forwards_put_upstream", func(t *testing.T) {
+		f := newTieredConditionFixture(t, true)
+		r := httptest.NewRequest(http.MethodPut, "http://s3.test/"+signingMetadataBucket+"/object", strings.NewReader("new body"))
+		r.Header.Set("Content-Length", strconv.Itoa(len("new body")))
+		r.Header.Add("If-None-Match", "*")
+		hash := sha256Hex([]byte("new body"))
+		r.Header.Set("X-Amz-Content-Sha256", hash)
+		if err := v4.NewSigner().SignHTTP(t.Context(), aws.Credentials{AccessKeyID: signingMetadataAccessKey, SecretAccessKey: signingMetadataSecretKey}, r, hash, "s3", signingMetadataRegion, time.Now().UTC()); err != nil {
+			t.Fatalf("sign request: %v", err)
+		}
+		if result, _, _, err := f.forwarder.ValidateAndGetCredentials(r); err != nil || result != proxy.AuthNotValidated {
+			t.Fatalf("transparent PUT ValidateAndGetCredentials = (%v, %v), want (AuthNotValidated, nil)", result, err)
+		}
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, r)
+		if w.Code != http.StatusPreconditionFailed || f.forwards.Load() != 1 {
+			t.Fatalf("transparent PUT = (status=%d, forwards=%d), want (412 from upstream, 1 forward)", w.Code, f.forwards.Load())
+		}
+	})
 }
 
 func TestTieredPutRepeatedConditionRouting(t *testing.T) {
@@ -204,7 +221,7 @@ func TestTieredPutRepeatedConditionRouting(t *testing.T) {
 		for _, prior := range []string{"over budget local", "upstream marker"} {
 			for _, shape := range []string{"pair", "trailing empty"} {
 				t.Run(header+"/"+prior+"/"+shape, func(t *testing.T) {
-					f := newTieredConditionFixture(t, true)
+					f := newTieredConditionFixture(t, false)
 					etag, version := f.seed(t, "object")
 					if prior == "upstream marker" {
 						meta, found, err := f.store.GetMeta(t.Context(), signingMetadataBucket, "object")
@@ -253,7 +270,7 @@ func TestTieredPutRepeatedEmptyConditions(t *testing.T) {
 	for _, header := range []string{"If-Match", "If-None-Match"} {
 		for _, values := range [][]string{{" "}, {"", ""}, {"", " "}} {
 			t.Run(header+"/"+strconv.Quote(strings.Join(values, ",")), func(t *testing.T) {
-				f := newTieredConditionFixture(t, true)
+				f := newTieredConditionFixture(t, false)
 				f.seed(t, "object")
 				w, _ := f.request(t, http.MethodPut, "object", "new body", header, values)
 				get, _ := f.request(t, http.MethodGet, "object", "", "", nil)
@@ -276,7 +293,7 @@ func TestTieredPutRepeatedWildcardExistence(t *testing.T) {
 	for _, header := range []string{"If-Match", "If-None-Match"} {
 		for _, state := range []string{"live", "missing", "missing body"} {
 			t.Run(header+"/"+state, func(t *testing.T) {
-				f := newTieredConditionFixture(t, true)
+				f := newTieredConditionFixture(t, false)
 				if state != "missing" {
 					f.seed(t, "object")
 				}
@@ -323,7 +340,7 @@ func TestTieredPutRepeatedWildcardExistence(t *testing.T) {
 }
 
 func TestTieredPutRepeatedConditionRacedCommit(t *testing.T) {
-	f := newTieredConditionFixture(t, true)
+	f := newTieredConditionFixture(t, false)
 	etag, _ := f.seed(t, "object")
 	var racingVersion uint64
 	// Run another writer at the metadata CAS boundary, after the conditional

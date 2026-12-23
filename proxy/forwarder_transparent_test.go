@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/tigrisdata/tag/auth"
 )
 
@@ -693,174 +695,77 @@ func TestReadAuthorizationQueryClassifierAcceptsOnlyObjectReadQueries(t *testing
 	}
 }
 
-func TestPlainObjectQueryClassifier(t *testing.T) {
-	const presignedParams = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKID%2Fdate%2Fregion%2Fs3%2Faws4_request&X-Amz-Date=20261005T180039Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=signature&X-Amz-Security-Token=token"
-	tests := []struct {
-		name  string
-		query string
-		want  bool
-	}{
-		{name: "empty query", want: true},
-		{name: "sdk x-id", query: "x-id=PutObject", want: true},
-		{name: "presigned params", query: presignedParams, want: true},
-		{name: "presigned with x-id", query: presignedParams + "&x-id=DeleteObject", want: true},
-		{name: "tagging", query: "tagging", want: false},
-		{name: "acl", query: "acl", want: false},
-		{name: "retention", query: "retention", want: false},
-		{name: "legal-hold", query: "legal-hold", want: false},
-		{name: "versionId", query: "versionId=v1", want: false},
-		{name: "multipart part", query: "partNumber=1&uploadId=u1", want: false},
-		{name: "abort multipart", query: "uploadId=u1", want: false},
-		{name: "unknown param", query: "foo=bar", want: false},
-		{name: "malformed percent encoding", query: "tagging%ZZ", want: false},
-		{name: "semicolon separator", query: "tagging;x-id=PutObject", want: false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := isPlainObjectQuery(tt.query); got != tt.want {
-				t.Fatalf("isPlainObjectQuery(%q) = %v, want %v", tt.query, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestGrantAuthorizationOperationScoping(t *testing.T) {
-	tests := []struct {
-		name       string
-		method     string
-		path       string
-		headers    http.Header
-		status     int
-		wantRead   bool
-		wantWrite  bool
-		wantDelete bool
-	}{
-		{name: "plain GET", method: http.MethodGet, path: "/bucket/key", status: http.StatusOK, wantRead: true},
-		{name: "plain HEAD", method: http.MethodHead, path: "/bucket/key", status: http.StatusOK, wantRead: true},
-		{name: "plain PUT", method: http.MethodPut, path: "/bucket/key", status: http.StatusOK, wantWrite: true},
-		{name: "plain PUT with x-id", method: http.MethodPut, path: "/bucket/key?x-id=PutObject", status: http.StatusOK, wantWrite: true},
-		{name: "plain DELETE", method: http.MethodDelete, path: "/bucket/key", status: http.StatusNoContent, wantDelete: true},
-		{name: "plain DELETE with x-id", method: http.MethodDelete, path: "/bucket/key?x-id=DeleteObject", status: http.StatusNoContent, wantDelete: true},
-		{name: "CopyObject PUT", method: http.MethodPut, path: "/bucket/key", headers: http.Header{"X-Amz-Copy-Source": {"/src/key"}}, status: http.StatusOK},
-		{name: "CopyObject PUT repeated empty-first header", method: http.MethodPut, path: "/bucket/key", headers: http.Header{"X-Amz-Copy-Source": {"", "/src/key"}}, status: http.StatusOK},
-		{name: "PUT tagging subresource", method: http.MethodPut, path: "/bucket/key?tagging", status: http.StatusOK},
-		{name: "PUT acl subresource", method: http.MethodPut, path: "/bucket/key?acl", status: http.StatusOK},
-		{name: "PUT upload part", method: http.MethodPut, path: "/bucket/key?partNumber=1&uploadId=u1", status: http.StatusOK},
-		{name: "PUT bucket creation", method: http.MethodPut, path: "/bucket", status: http.StatusOK},
-		{name: "DELETE tagging subresource", method: http.MethodDelete, path: "/bucket/key?tagging", status: http.StatusNoContent},
-		{name: "DELETE abort multipart", method: http.MethodDelete, path: "/bucket/key?uploadId=u1", status: http.StatusNoContent},
-		{name: "DELETE object version", method: http.MethodDelete, path: "/bucket/key?versionId=v1", status: http.StatusNoContent},
-		{name: "DELETE bucket", method: http.MethodDelete, path: "/bucket", status: http.StatusNoContent},
-		{name: "POST complete multipart", method: http.MethodPost, path: "/bucket/key?uploadId=u1", status: http.StatusOK},
-		{name: "POST bulk delete", method: http.MethodPost, path: "/bucket?delete", status: http.StatusOK},
-		{name: "non-2xx PUT", method: http.MethodPut, path: "/bucket/key", status: http.StatusForbidden},
-		{name: "non-2xx DELETE", method: http.MethodDelete, path: "/bucket/key", status: http.StatusForbidden},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			const accessKey = "OPSCOPEKEY"
-			keys := auth.NewDerivedKeyStore(auth.DefaultDerivedKeyTTL)
-			authz := auth.NewAuthzCache(time.Minute)
-			unwrapper, err := auth.NewKeyUnwrapper(transparentResponseTestSecret)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fwd := &transparentForwarder{
-				derivedKeyStore: keys,
-				validator:       auth.NewRequestValidator(keys),
-				keyUnwrapper:    unwrapper,
-				authzCache:      authz,
-			}
-			req := transparentResponseTestRequest(t, tt.method, tt.path, accessKey)
-			for k, vals := range tt.headers {
-				for _, v := range vals {
-					req.Header.Add(k, v)
-				}
-			}
-			resp := &http.Response{StatusCode: tt.status, Header: make(http.Header)}
-			fwd.interceptResponse(resp, req)
-
-			if got := authz.IsAuthorizedFor(accessKey, "bucket", auth.AuthzRead); got != tt.wantRead {
-				t.Errorf("AuthzRead = %v, want %v", got, tt.wantRead)
-			}
-			if got := authz.IsAuthorizedFor(accessKey, "bucket", auth.AuthzWrite); got != tt.wantWrite {
-				t.Errorf("AuthzWrite = %v, want %v", got, tt.wantWrite)
-			}
-			if got := authz.IsAuthorizedFor(accessKey, "bucket", auth.AuthzDelete); got != tt.wantDelete {
-				t.Errorf("AuthzDelete = %v, want %v", got, tt.wantDelete)
-			}
-		})
-	}
-}
-
-func TestValidateLocallyRequiresOperationGrant(t *testing.T) {
+func TestTransparentValidateLocallyAllowsOnlyReadAuthorizableRequests(t *testing.T) {
 	const (
-		accessKey = "LOCALAUTHOPKEY"
-		secretKey = "local-auth-op-secret"
-		region    = "us-east-1"
+		ak     = "tid_test_ak"
+		sk     = "tsec_test_sk"
+		region = "us-east-1"
+		bucket = "test-bucket"
 	)
 
+	creds := auth.NewCredentialStore()
+	creds.AddCredential(ak, sk)
 	now := time.Now().UTC()
 	date := now.Format("20060102")
-	creds := auth.NewCredentialStore()
-	creds.AddCredential(accessKey, secretKey)
-	signingKey, err := creds.GetSigningKey(accessKey, date, region)
+	derived, err := creds.GetSigningKey(ak, date, region)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("GetSigningKey: %v", err)
 	}
+	derivedKeys := auth.NewDerivedKeyStore(auth.DefaultDerivedKeyTTL)
+	derivedKeys.Store(ak, date, region, derived)
+	authzCache := auth.NewAuthzCache(auth.DefaultAuthzCacheTTL)
+	authzCache.Grant(ak, bucket)
 
-	keys := auth.NewDerivedKeyStore(auth.DefaultDerivedKeyTTL)
-	keys.Store(accessKey, date, region, signingKey)
+	fwd := NewForwarder(
+		creds,
+		"http://upstream.local",
+		region,
+		10,
+		auth.NewProxySigner("proxy-ak", "proxy-sk"),
+		&LocalAuthConfig{
+			DerivedKeyStore: derivedKeys,
+			Validator:       auth.NewRequestValidator(derivedKeys),
+			AuthzCache:      authzCache,
+		},
+	)
 
-	sign := func(method, path string, extraHeaders http.Header) *http.Request {
-		req, err := auth.NewRequestSigner("https://upstream.example.com", region).SignRequest(
-			context.Background(), method, path, nil, "", accessKey, secretKey, extraHeaders,
-		)
-		if err != nil {
-			t.Fatal(err)
+	sign := func(method, target string) *http.Request {
+		req := httptest.NewRequest(method, "http://tag.local"+target, nil)
+		req.Host = "tag.local"
+		req.Header.Set("X-Amz-Content-Sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+		if err := v4.NewSigner().SignHTTP(
+			req.Context(),
+			aws.Credentials{AccessKeyID: ak, SecretAccessKey: sk},
+			req,
+			req.Header.Get("X-Amz-Content-Sha256"),
+			"s3",
+			region,
+			now,
+		); err != nil {
+			t.Fatalf("SignHTTP %s %s: %v", method, target, err)
 		}
 		return req
 	}
 
 	tests := []struct {
 		name       string
-		grantOp    auth.AuthzOperation
 		method     string
-		path       string
-		headers    http.Header
+		target     string
 		wantResult AuthResult
 	}{
-		{name: "read grant validates GET", grantOp: auth.AuthzRead, method: http.MethodGet, path: "/bucket/key", wantResult: AuthValidated},
-		{name: "read grant validates HEAD", grantOp: auth.AuthzRead, method: http.MethodHead, path: "/bucket/key", wantResult: AuthValidated},
-		{name: "read grant rejects PUT", grantOp: auth.AuthzRead, method: http.MethodPut, path: "/bucket/key", wantResult: AuthNotValidated},
-		{name: "read grant rejects DELETE", grantOp: auth.AuthzRead, method: http.MethodDelete, path: "/bucket/key", wantResult: AuthNotValidated},
-		{name: "read grant validates CompleteMultipartUpload", grantOp: auth.AuthzRead, method: http.MethodPost, path: "/bucket/key?uploadId=u1", wantResult: AuthValidated},
-		{name: "read grant rejects other POST", grantOp: auth.AuthzRead, method: http.MethodPost, path: "/bucket/key?uploads", wantResult: AuthNotValidated},
-		{name: "write grant validates plain PUT", grantOp: auth.AuthzWrite, method: http.MethodPut, path: "/bucket/key", wantResult: AuthValidated},
-		{name: "write grant rejects GET", grantOp: auth.AuthzWrite, method: http.MethodGet, path: "/bucket/key", wantResult: AuthNotValidated},
-		{name: "write grant rejects HEAD", grantOp: auth.AuthzWrite, method: http.MethodHead, path: "/bucket/key", wantResult: AuthNotValidated},
-		{name: "write grant rejects DELETE", grantOp: auth.AuthzWrite, method: http.MethodDelete, path: "/bucket/key", wantResult: AuthNotValidated},
-		{name: "write grant rejects CopyObject PUT", grantOp: auth.AuthzWrite, method: http.MethodPut, path: "/bucket/key", headers: http.Header{"X-Amz-Copy-Source": {"/src/key"}}, wantResult: AuthNotValidated},
-		{name: "write grant rejects subresource PUT", grantOp: auth.AuthzWrite, method: http.MethodPut, path: "/bucket/key?tagging", wantResult: AuthNotValidated},
-		{name: "delete grant validates plain DELETE", grantOp: auth.AuthzDelete, method: http.MethodDelete, path: "/bucket/key", wantResult: AuthValidated},
-		{name: "delete grant rejects GET", grantOp: auth.AuthzDelete, method: http.MethodGet, path: "/bucket/key", wantResult: AuthNotValidated},
-		{name: "delete grant rejects PUT", grantOp: auth.AuthzDelete, method: http.MethodPut, path: "/bucket/key", wantResult: AuthNotValidated},
-		{name: "delete grant rejects subresource DELETE", grantOp: auth.AuthzDelete, method: http.MethodDelete, path: "/bucket/key?versionId=v1", wantResult: AuthNotValidated},
+		{name: "GET object", method: http.MethodGet, target: "/" + bucket + "/k", wantResult: AuthValidated},
+		{name: "HEAD object", method: http.MethodHead, target: "/" + bucket + "/k", wantResult: AuthValidated},
+		{name: "CompleteMultipartUpload", method: http.MethodPost, target: "/" + bucket + "/k?uploadId=u1", wantResult: AuthValidated},
+		{name: "PUT object", method: http.MethodPut, target: "/" + bucket + "/k", wantResult: AuthNotValidated},
+		{name: "DELETE object", method: http.MethodDelete, target: "/" + bucket + "/k", wantResult: AuthNotValidated},
+		{name: "POST CreateMultipartUpload", method: http.MethodPost, target: "/" + bucket + "/k?uploads", wantResult: AuthNotValidated},
+		{name: "POST DeleteObjects", method: http.MethodPost, target: "/" + bucket + "?delete", wantResult: AuthNotValidated},
+		{name: "POST uploadId with partNumber", method: http.MethodPost, target: "/" + bucket + "/k?uploadId=u1&partNumber=1", wantResult: AuthNotValidated},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			authz := auth.NewAuthzCache(time.Minute)
-			authz.GrantOperation(accessKey, "bucket", tt.grantOp)
-			fwd := &transparentForwarder{
-				proxySigner:     auth.NewProxySigner("proxy-ak", "proxy-sk"),
-				derivedKeyStore: keys,
-				validator:       auth.NewRequestValidator(keys),
-				authzCache:      authz,
-			}
-			result, _, _, err := fwd.ValidateAndGetCredentials(sign(tt.method, tt.path, tt.headers))
+			result, _, _, err := fwd.ValidateAndGetCredentials(sign(tt.method, tt.target))
 			if err != nil {
 				t.Fatalf("ValidateAndGetCredentials() error = %v", err)
 			}
@@ -869,4 +774,13 @@ func TestValidateLocallyRequiresOperationGrant(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("malformed auth on PUT still returns error", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "http://tag.local/"+bucket+"/k", nil)
+		req.Header.Set("Authorization", "AWS4-HMAC-SHA256 malformed")
+		result, _, _, err := fwd.ValidateAndGetCredentials(req)
+		if err == nil || result != AuthNotValidated {
+			t.Fatalf("malformed PUT auth = (%v, %v), want (AuthNotValidated, non-nil err)", result, err)
+		}
+	})
 }

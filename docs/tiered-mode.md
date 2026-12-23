@@ -21,22 +21,27 @@ existing incomplete/aborted stream handling remains in force; TAG cannot replace
 that response with an S3 error document.
 
 **Small objects (declared size ≤ `cache.size_threshold`) are the local tier.**
-PUT STREAMS the object into the local cache — the body is never buffered in
-memory, so the threshold can be sized to the workload without a per-request
-memory cost. The MD5 ETag is computed over the decoded bytes as they stream;
-because the ETag cannot exist before the last byte, the body is keyed by a
-per-write id carried in the metadata (`BodyRef`), and the metadata commit is
-what makes the entry visible. After admission and any local precondition pass
-and the full body passes its declared-length and any Content-MD5 checks, a PUT
-routed to the local tier checks a concrete SigV4 payload hash against the
-streamed bytes before that commit.
-Conditional writes against an upstream-tier marker stay on the forwarding
-path. `UNSIGNED-PAYLOAD` and aws-chunked streaming markers retain their
-existing handling. `If-Match`/`If-None-Match` are honored: nonempty field
-lines are evaluated as one comma-separated entity-tag list, with strong
-comparison for `If-Match` and weak comparison for `If-None-Match`. GET, HEAD,
-and DELETE are served entirely locally. Reads and writes of small objects
-generate zero upstream traffic.
+In signing tiered mode, PUT streams the object directly into the local cache —
+the body is never buffered in memory, so the threshold can be sized to the
+workload without a per-request memory cost. The MD5 ETag is computed over the
+decoded bytes as they stream; because the ETag cannot exist before the last
+byte, the body is keyed by a per-write id carried in the metadata (`BodyRef`),
+and the metadata commit is what makes the entry visible. After admission and any
+local precondition pass and the full body passes its declared-length and any
+Content-MD5 checks, a PUT routed to the local tier checks a concrete SigV4
+payload hash against the streamed bytes before that commit. Conditional writes
+against an upstream-tier marker stay on the forwarding path. `UNSIGNED-PAYLOAD`
+and aws-chunked streaming markers retain their existing handling.
+`If-Match`/`If-None-Match` are honored: nonempty field lines are evaluated as
+one comma-separated entity-tag list, with strong comparison for `If-Match` and
+weak comparison for `If-None-Match`. GET, HEAD, and DELETE are served entirely
+locally, so small-object reads and writes in signing tiered mode generate zero
+upstream traffic. In transparent tiered mode (Tigris endpoints), `AuthzCache`
+caches only per-bucket read authorization, so `PUT` and `DELETE` always forward
+upstream with the client's original signature unchanged; small writes land in
+the upstream tier with a metadata marker and re-tier into the local tier on
+their first validated read so subsequent GET and HEAD requests are served
+locally without upstream traffic.
 
 A forwarded `DeleteObjects` request removes local metadata only when a complete,
 parseable 2xx result establishes that at least one requested delete for the key
@@ -48,11 +53,12 @@ TAG stores a metadata marker locally. HEAD answers from the marker; GET
 forwards for the body — the mode's only body traffic. DELETE forwards and
 drops the marker.
 
-**Cross-tier overwrites clean up the displaced version.** A small write over an
-upstream-tier object deletes the upstream copy asynchronously (best-effort —
-a failure leaves an orphan for the upstream bucket's own expiry to collect).
-A large write over a local-tier object frees the local copy. With no prior
-metadata, nothing is cached and nothing is cleaned.
+**Cross-tier overwrites clean up the displaced version.** When a small PUT
+lands in the local tier over an upstream-tier object, TAG deletes the displaced
+upstream copy asynchronously (best-effort — a failure leaves an orphan for the
+upstream bucket's own expiry to collect; disabled on non-Tigris endpoints, see
+below). A large write over a local-tier object frees the local copy. With no
+prior metadata, nothing is cached and nothing is cleaned.
 
 **Population is by writes, plus one healing read-populate.** There is no
 write-through of large bodies and no general read-populate: every unique read
@@ -70,27 +76,29 @@ upstream copy is left for the upstream bucket's own expiry.
 
 ## Persistence
 
-The local tier is a cache, not durable storage. A small object written through
-tiered mode exists only in the embedded cache on the pod that owns its key:
-there is no upstream copy and no replication to other pods. Losing that pod's
-volume loses every local-tier object it held. Local-tier entries are also
-stored under `cache.ttl` (default 24h) and read as misses once they expire,
-exactly like a cache eviction. Large objects keep their body upstream; only
-their metadata marker is subject to the same single-copy, TTL-bound storage.
+The local tier is a cache, not durable storage. In signing tiered mode, a small
+object written directly to the local tier exists only in the embedded cache on
+the pod that owns its key: there is no upstream copy and no replication to
+other pods. Losing that pod's volume loses every local-tier-only object it
+held. Local-tier entries are also stored under `cache.ttl` (default 24h) and
+read as misses once they expire, exactly like a cache eviction. Large objects
+(and small objects written through transparent tiered mode) keep their body
+upstream; their metadata marker — and any re-tiered local copy — is still
+subject to the same single-copy, TTL-bound storage.
 
 The caller must therefore keep the authoritative copy elsewhere and treat
 every TAG miss, whether from expiry, eviction, or data loss, as "not cached".
-Tiered mode trades durability for zero upstream traffic on small objects; it
-is not a store of record.
+Tiered mode trades durability for local-tier serving on small objects; it is
+not a store of record.
 
 The local tier also has a budget. While the serving node's tracked usage is at
 or above `cache.populate_shed_disk_ratio` (default 1.05) of
-`max_disk_usage_bytes`, a small PUT is placed upstream with a marker instead
-of in the local tier, and the re-tier that would normally pull it back on read
-is skipped. Conditional writes (`If-Match`, `If-None-Match`) are exempt from
-that check, since their precondition is evaluated against the local copy; a
-conditional write against an upstream-tier marker still forwards upstream, as
-it always has. In a cluster the body may belong to another node: when only
+`max_disk_usage_bytes`, a local-tier small PUT is placed upstream with a marker
+instead of in the local tier, and the re-tier that would normally pull a small
+upstream-tier object into the local tier on read is skipped. Conditional writes
+(`If-Match`, `If-None-Match`) are exempt from that check, since their
+precondition is evaluated against the local copy; a conditional write against
+an upstream-tier marker still forwards upstream, as it always has. In a cluster the body may belong to another node: when only
 that owning node is over budget, it refuses the body after it has been
 consumed and the PUT answers `503 SlowDown` for the client to retry. With
 `cache.populate_shed_reject` the serving node's own pre-check answers
@@ -101,18 +109,20 @@ counted in `tag_cache_populate_disk_shed_total`; see
 
 ## Authentication
 
-The transparent-proxy flow, with operation-scoped bucket grants. Tiered
-semantics apply only to requests whose SigV4 signature TAG validated locally
-and whose `(accessKey, bucket, operation)` grant is cached (`read` for
-`GetObject`/`HeadObject`, `write` for plain `PutObject`, `delete` for plain
-`DeleteObject`); a request without that operation's grant (unknown key,
-anonymous, expired, or read-only client attempting a mutation) forwards to
-upstream for authoritative enforcement, and keys and operation grants are
-learned from those 2xx responses. Until the write grant is cached, small writes
-land in the upstream tier (with a marker, so they stay readable) — the first
-such write's 2xx is itself what teaches the keys and write grant, and
-re-tier-on-read moves those objects into the local tier on their first
-validated read.
+The transparent-proxy flow, unchanged. Tiered local reads apply to requests
+whose SigV4 signature and bucket read grant TAG validated locally; a request it
+cannot validate yet (unknown key, anonymous) forwards to upstream exactly as in
+transparent mode, and keys are learned from those responses. Because
+`AuthzCache` caches only per-bucket read authorization, transparent-mode `PUT`
+and `DELETE` mutations always forward to upstream with the client's original
+signature unchanged so upstream enforces per-key write/delete IAM and
+conditional preconditions; small writes land in the upstream tier with a
+metadata marker (so immediate reads stay consistent), and re-tier-on-read moves
+those objects into the local tier on their first validated read so subsequent
+`GET` and `HEAD` requests are served locally without upstream traffic. Signing
+tiered mode validates mutations locally against TAG's credential store and
+continues to serve small `PUT` and `DELETE` requests directly from the local
+tier.
 
 **Forwarding flavor is decided by the endpoint.** Tiering is a caching
 topology, not a forwarding flavor: a tiered deployment fronting a Tigris
@@ -124,19 +134,18 @@ about the backend behind it — forwards the signing way (TAG validates the
 caller against its credential store and re-signs). The startup log states
 which flavor was selected.
 
-**Credential requirement** (Tigris-backed tiered deployments): unlike proxy
-mode's read-only guidance (which targets customer buckets), tiered mode's
-upstream is the operator's own cache bucket, and the validated caller's key
-must have **delete** permission there — the cross-tier cleanup DELETE is
-signed with it. With read-only credentials every cleanup is rejected (visible
-as `tag_tiered_cleanup_total{outcome="rejected"}`) and displaced upstream
-copies accumulate until bucket expiry. On any other endpoint the cleanup is
-never issued (next paragraph), so TAG's *background* operations need only
-**read** on the key (the re-tier fetch is a GET) and `rejected` cannot occur.
-That is not the key's overall requirement: on the signing flavor the same
-credential-store key re-signs every forwarded client operation — large-object
-PUTs, upstream-tier DELETEs, multipart, copies — so it must carry whatever
-those operations need.
+**Credential requirement** (Tigris-backed tiered deployments): in transparent
+tiered mode, `PUT` and `DELETE` forward to upstream under the client's own
+signature (local auth is always enabled for transparent forwarding), so TAG's
+background operations (re-tier `GET` and multipart marker `HEAD`) need only
+**read** permission on TAG's proxy key; cross-tier cleanup `DELETE` requests
+are not issued for transparent-mode writes. On any non-Tigris endpoint the
+cleanup is also never issued (next paragraph), so TAG's *background* operations
+need only **read** on the key (the re-tier fetch is a GET) and `rejected`
+cannot occur. That is not the key's overall requirement: on the signing flavor
+the same credential-store key re-signs every forwarded client operation —
+large-object PUTs, upstream-tier DELETEs, multipart, copies — so it must carry
+whatever those operations need.
 
 **Non-Tigris endpoints: cross-tier cleanup is disabled.** The cleanup DELETE
 carries `If-Match` so a racing replacement is never deleted, and that safety

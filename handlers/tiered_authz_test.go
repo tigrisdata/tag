@@ -15,7 +15,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,76 +30,77 @@ import (
 	"github.com/tigrisdata/tag/proxy"
 )
 
-type tieredAuthzPermissions struct {
-	allowRead      bool
-	allowWrite     bool
-	allowDelete    bool
-	allowTagging   bool
-	allowCopyWrite bool
+type tieredAuthzPerms struct {
+	allowRead    bool
+	allowWrite   bool
+	allowDelete  bool
+	writePrefix  string
+	deletePrefix string
+}
+
+type tieredAuthzPrincipal struct {
+	secretKey string
+	buckets   map[string]tieredAuthzPerms
 }
 
 type tieredAuthzUpstream struct {
-	mu                  sync.Mutex
-	objects             map[string][]byte
-	etags               map[string]string
-	perms               map[string]map[string]tieredAuthzPermissions // accessKey -> bucket -> perms
-	secrets             map[string]string                            // accessKey -> secretKey
-	proxyAccessKey      string
-	wrapKey             []byte
-	upstreamHits        int
-	proxyDeleteCount    int
-	proxyDeleteKeys     []string
-	proxyDeleteDoneChan chan string
+	region      string
+	proxyAK     string
+	proxySecret string
+
+	mu           sync.Mutex
+	principals   map[string]tieredAuthzPrincipal
+	objects      map[string][]byte
+	etags        map[string]string
+	proxyDeletes int
+	getHits      map[string]int
+	onPut        func(path string, r *http.Request)
+	server       *httptest.Server
 }
 
-func newTieredAuthzUpstream(proxyAK, proxySK string) *tieredAuthzUpstream {
-	wrapKey := sha256.Sum256([]byte(proxySK))
-	return &tieredAuthzUpstream{
-		objects:             make(map[string][]byte),
-		etags:               make(map[string]string),
-		perms:               make(map[string]map[string]tieredAuthzPermissions),
-		secrets:             map[string]string{proxyAK: proxySK},
-		proxyAccessKey:      proxyAK,
-		wrapKey:             wrapKey[:],
-		proxyDeleteDoneChan: make(chan string, 16),
+func newTieredAuthzUpstream(t *testing.T, region, proxyAK, proxySecret string) *tieredAuthzUpstream {
+	t.Helper()
+	u := &tieredAuthzUpstream{
+		region:      region,
+		proxyAK:     proxyAK,
+		proxySecret: proxySecret,
+		principals:  make(map[string]tieredAuthzPrincipal),
+		objects:     make(map[string][]byte),
+		etags:       make(map[string]string),
+		getHits:     make(map[string]int),
 	}
+	u.server = httptest.NewServer(http.HandlerFunc(u.serveHTTP))
+	t.Cleanup(u.server.Close)
+	return u
 }
 
-func (u *tieredAuthzUpstream) addPrincipal(ak, sk, bucket string, perms tieredAuthzPermissions) {
+func (u *tieredAuthzUpstream) addPrincipal(ak, sk, bucket string, perms tieredAuthzPerms) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.secrets[ak] = sk
-	if u.perms[ak] == nil {
-		u.perms[ak] = make(map[string]tieredAuthzPermissions)
+	p, ok := u.principals[ak]
+	if !ok {
+		p = tieredAuthzPrincipal{secretKey: sk, buckets: make(map[string]tieredAuthzPerms)}
 	}
-	u.perms[ak][bucket] = perms
+	p.buckets[bucket] = perms
+	u.principals[ak] = p
 }
 
-func (u *tieredAuthzUpstream) setPermissions(ak, bucket string, perms tieredAuthzPermissions) {
+func (u *tieredAuthzUpstream) setOnPut(fn func(path string, r *http.Request)) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.perms[ak] == nil {
-		u.perms[ak] = make(map[string]tieredAuthzPermissions)
-	}
-	u.perms[ak][bucket] = perms
+	u.onPut = fn
+	u.mu.Unlock()
 }
 
-func (u *tieredAuthzUpstream) resetHits() {
+func (u *tieredAuthzUpstream) proxyDeleteCount() int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.upstreamHits = 0
+	return u.proxyDeletes
 }
 
-func (u *tieredAuthzUpstream) hits() int {
+func (u *tieredAuthzUpstream) getHitCount(path string) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.upstreamHits
-}
-
-func (u *tieredAuthzUpstream) proxyDeletes() int {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.proxyDeleteCount
+	return u.getHits[path]
 }
 
 func (u *tieredAuthzUpstream) hasObject(path string) bool {
@@ -107,182 +110,27 @@ func (u *tieredAuthzUpstream) hasObject(path string) bool {
 	return ok
 }
 
-func (u *tieredAuthzUpstream) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	u.mu.Lock()
-	u.upstreamHits++
-	u.mu.Unlock()
-
-	authInfo, err := auth.ParseAuthInfo(r)
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	ak := authInfo.AccessKey
-	bucket, key := proxy.ParseBucketKey(r)
-	if bucket == "" || key == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	objPath := "/" + bucket + "/" + key
-
-	u.mu.Lock()
-	secret, knownSecret := u.secrets[ak]
-	isProxy := ak == u.proxyAccessKey
-	p := u.perms[ak][bucket]
-	u.mu.Unlock()
-
-	if !knownSecret {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-
-	if isProxy {
-		if r.Method == http.MethodDelete {
-			u.mu.Lock()
-			if ifMatch := r.Header.Get("If-Match"); ifMatch != "" && u.etags[objPath] != "" && ifMatch != u.etags[objPath] {
-				u.mu.Unlock()
-				w.WriteHeader(http.StatusPreconditionFailed)
-				return
-			}
-			u.proxyDeleteCount++
-			u.proxyDeleteKeys = append(u.proxyDeleteKeys, objPath)
-			delete(u.objects, objPath)
-			delete(u.etags, objPath)
-			u.mu.Unlock()
-			select {
-			case u.proxyDeleteDoneChan <- objPath:
-			default:
-			}
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-
-	// Teach TAG the principal's signing key whenever the proxy sent proxy headers.
-	attachDerivedKeys := func() {
-		if r.Header.Get("X-Tigris-Proxy-Access-Key") == "" {
-			return
-		}
-		headerVal, encErr := u.encryptDerivedKey(ak, secret, authInfo.Date, authInfo.Region)
-		if encErr == nil {
-			w.Header().Set("X-Tigris-Proxy-Signing-Keys", headerVal)
-		}
-	}
-
-	q := r.URL.Query()
-	isTagging := q.Has("tagging")
-	isCopy := len(r.Header.Values("X-Amz-Copy-Source")) > 0
-
-	switch r.Method {
-	case http.MethodGet, http.MethodHead:
-		if !p.allowRead {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		u.mu.Lock()
-		body, exists := u.objects[objPath]
-		etag := u.etags[objPath]
-		u.mu.Unlock()
-		if !exists {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		attachDerivedKeys()
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			_, _ = w.Write(body)
-		}
-
-	case http.MethodPut:
-		if isTagging {
-			if !p.allowTagging {
-				w.WriteHeader(http.StatusForbidden)
-				return
-			}
-			_, _ = io.Copy(io.Discard, r.Body)
-			attachDerivedKeys()
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if isCopy {
-			if !p.allowCopyWrite {
-				w.WriteHeader(http.StatusForbidden)
-				return
-			}
-			attachDerivedKeys()
-			w.Header().Set("ETag", `"copied"`)
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if !p.allowWrite {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		sum := md5.Sum(body)
-		etag := fmt.Sprintf(`"%x"`, sum)
-		u.mu.Lock()
-		u.objects[objPath] = body
-		u.etags[objPath] = etag
-		u.mu.Unlock()
-		attachDerivedKeys()
-		w.Header().Set("ETag", etag)
-		w.WriteHeader(http.StatusOK)
-
-	case http.MethodDelete:
-		if isTagging {
-			if !p.allowTagging {
-				w.WriteHeader(http.StatusForbidden)
-				return
-			}
-			attachDerivedKeys()
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if !p.allowDelete {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		u.mu.Lock()
-		delete(u.objects, objPath)
-		delete(u.etags, objPath)
-		u.mu.Unlock()
-		attachDerivedKeys()
-		w.WriteHeader(http.StatusNoContent)
-
-	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
-	}
-}
-
-func (u *tieredAuthzUpstream) encryptDerivedKey(ak, sk, date, region string) (string, error) {
+func (u *tieredAuthzUpstream) wrapSigningKeys(ak, sk, date string) (string, error) {
 	hmacSHA256 := func(key, data []byte) []byte {
 		h := hmac.New(sha256.New, key)
 		h.Write(data)
 		return h.Sum(nil)
 	}
 	kDate := hmacSHA256([]byte("AWS4"+sk), []byte(date))
-	kRegion := hmacSHA256(kDate, []byte(region))
+	kRegion := hmacSHA256(kDate, []byte(u.region))
 	kService := hmacSHA256(kRegion, []byte("s3"))
 	kSigning := hmacSHA256(kService, []byte("aws4_request"))
 
-	payload := []auth.SigningKeyEntry{
-		{
-			Date:       date,
-			Region:     region,
-			SigningKey: hex.EncodeToString(kSigning),
-		},
-	}
-	plaintext, err := json.Marshal(payload)
+	payload, err := json.Marshal([]auth.SigningKeyEntry{{
+		Date:       date,
+		Region:     u.region,
+		SigningKey: hex.EncodeToString(kSigning),
+	}})
 	if err != nil {
 		return "", err
 	}
-	block, err := aes.NewCipher(u.wrapKey)
+	aesKey := sha256.Sum256([]byte(u.proxySecret))
+	block, err := aes.NewCipher(aesKey[:])
 	if err != nil {
 		return "", err
 	}
@@ -294,73 +142,219 @@ func (u *tieredAuthzUpstream) encryptDerivedKey(ak, sk, date, region string) (st
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	ciphertext := gcm.Seal(nonce, nonce, plaintext, []byte(ak))
-	return base64.StdEncoding.EncodeToString(ciphertext), nil
+	return base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, payload, []byte(ak))), nil
+}
+
+func (u *tieredAuthzUpstream) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	authInfo, err := auth.ParseAuthInfo(r)
+	if err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	ak := authInfo.AccessKey
+	trimmed := strings.TrimPrefix(r.URL.Path, "/")
+	bucket, key, _ := strings.Cut(trimmed, "/")
+
+	if ak == u.proxyAK {
+		switch r.Method {
+		case http.MethodGet:
+			u.mu.Lock()
+			body, ok := u.objects[r.URL.Path]
+			etag := u.etags[r.URL.Path]
+			u.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		case http.MethodDelete:
+			u.mu.Lock()
+			u.proxyDeletes++
+			delete(u.objects, r.URL.Path)
+			delete(u.etags, r.URL.Path)
+			u.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+		return
+	}
+
+	u.mu.Lock()
+	principal, known := u.principals[ak]
+	onPut := u.onPut
+	u.mu.Unlock()
+	if !known {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	perms := principal.buckets[bucket]
+	attachKeys := func() {
+		if wrapped, err := u.wrapSigningKeys(ak, principal.secretKey, authInfo.Date); err == nil {
+			w.Header().Set("X-Tigris-Proxy-Signing-Keys", wrapped)
+		}
+	}
+
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		if !perms.allowRead {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		u.mu.Lock()
+		u.getHits[r.URL.Path]++
+		body, ok := u.objects[r.URL.Path]
+		etag := u.etags[r.URL.Path]
+		u.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		attachKeys()
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(body)
+		}
+	case http.MethodPut:
+		if onPut != nil {
+			onPut(r.URL.Path, r)
+		}
+		if !perms.allowWrite || (perms.writePrefix != "" && !strings.HasPrefix(key, perms.writePrefix)) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("X-Amz-Content-Sha256") == proxy.StreamingPayloadHash+"-TRAILER" {
+			// Reject forged chunk/trailer signatures when forwarded untouched.
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		body := raw
+		if r.Header.Get("X-Amz-Content-Sha256") == proxy.StreamingUnsignedTrailerHash {
+			// Decode simple single-chunk unsigned trailer payload for test verification.
+			if idx := bytes.Index(raw, []byte("\r\n")); idx >= 0 {
+				rest := raw[idx+2:]
+				if end := bytes.Index(rest, []byte("\r\n0\r\n")); end >= 0 {
+					body = append([]byte(nil), rest[:end]...)
+				}
+			}
+		}
+		ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+		ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
+
+		u.mu.Lock()
+		_, exists := u.objects[r.URL.Path]
+		curETag := u.etags[r.URL.Path]
+		if ifMatch != "" {
+			if !exists {
+				u.mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if ifMatch != "*" && ifMatch != curETag {
+				u.mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+		}
+		if ifNoneMatch != "" && exists && (ifNoneMatch == "*" || ifNoneMatch == curETag) {
+			u.mu.Unlock()
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		sum := md5.Sum(body)
+		etag := fmt.Sprintf(`"%x"`, sum)
+		u.objects[r.URL.Path] = append([]byte(nil), body...)
+		u.etags[r.URL.Path] = etag
+		u.mu.Unlock()
+
+		attachKeys()
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusOK)
+	case http.MethodDelete:
+		if !perms.allowDelete || (perms.deletePrefix != "" && !strings.HasPrefix(key, perms.deletePrefix)) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		u.mu.Lock()
+		delete(u.objects, r.URL.Path)
+		delete(u.etags, r.URL.Path)
+		u.mu.Unlock()
+		attachKeys()
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
 }
 
 type tieredAuthzEnv struct {
 	t        *testing.T
-	router   http.Handler
+	region   string
 	upstream *tieredAuthzUpstream
 	authz    *auth.AuthzCache
-	region   string
+	store    *cache.Cache
+	router   http.Handler
 }
 
-func newTieredAuthzEnv(t *testing.T, sizeThreshold int64) *tieredAuthzEnv {
+func newTieredAuthzEnv(t *testing.T, threshold int64) *tieredAuthzEnv {
 	t.Helper()
 	const (
-		proxyAK = "tid_proxy_key_0001"
+		region  = "us-east-1"
+		proxyAK = "tid_proxy_0001"
 		proxySK = "tsec_proxy_secret_0001"
-		region  = "auto"
 	)
-
-	upstream := newTieredAuthzUpstream(proxyAK, proxySK)
-	srv := httptest.NewServer(http.HandlerFunc(upstream.serveHTTP))
-	t.Cleanup(srv.Close)
-
+	upstream := newTieredAuthzUpstream(t, region, proxyAK, proxySK)
 	derivedKeys := auth.NewDerivedKeyStore(auth.DefaultDerivedKeyTTL)
 	authzCache := auth.NewAuthzCache(auth.DefaultAuthzCacheTTL)
 	unwrapper, err := auth.NewKeyUnwrapper(proxySK)
 	if err != nil {
 		t.Fatalf("NewKeyUnwrapper: %v", err)
 	}
-	localAuth := &proxy.LocalAuthConfig{
-		DerivedKeyStore: derivedKeys,
-		Validator:       auth.NewRequestValidator(derivedKeys),
-		KeyUnwrapper:    unwrapper,
-		AuthzCache:      authzCache,
-	}
-
-	creds := auth.NewCredentialStore()
-	fwd := proxy.NewForwarder(creds, srv.URL, region, 10, auth.NewProxySigner(proxyAK, proxySK), localAuth)
-
+	fwd := proxy.NewForwarder(
+		auth.NewCredentialStore(),
+		upstream.server.URL,
+		region,
+		10,
+		auth.NewProxySigner(proxyAK, proxySK),
+		&proxy.LocalAuthConfig{
+			DerivedKeyStore: derivedKeys,
+			Validator:       auth.NewRequestValidator(derivedKeys),
+			KeyUnwrapper:    unwrapper,
+			AuthzCache:      authzCache,
+		},
+	)
 	cfg := config.NewDefault()
 	cfg.Mode = config.ModeTiered
-	cfg.Cache.SizeThreshold = sizeThreshold
+	cfg.Cache.SizeThreshold = threshold
 	cfg.Cache.SetBlockCachingEnabled(false)
 	cfg.Cache.SetLegacyCoordination(false)
 	cfg.Upstream.Region = region
 
-	c := cache.NewCacheWithClient(cacheclient.NewMemoryCache(), &cfg.Cache)
-	svc := proxy.NewService(fwd, c, cfg)
+	store := cache.NewCacheWithClient(cacheclient.NewMemoryCache(), &cfg.Cache)
+	svc := proxy.NewService(fwd, store, cfg)
 	t.Cleanup(svc.Stop)
-
 	return &tieredAuthzEnv{
 		t:        t,
-		router:   NewServer(svc, "127.0.0.1", 0, false, 0).Router(),
+		region:   region,
 		upstream: upstream,
 		authz:    authzCache,
-		region:   region,
+		store:    store,
+		router:   NewServer(svc, "127.0.0.1", 0, false, 0).Router(),
 	}
 }
 
-func (e *tieredAuthzEnv) doSigned(method, path string, body []byte, ak, sk string, extra http.Header) *httptest.ResponseRecorder {
+func (e *tieredAuthzEnv) newSignedRequest(method, path string, body []byte, ak, sk string, extra http.Header) *http.Request {
 	e.t.Helper()
-	var bodyReader io.Reader
+	var rdr io.Reader
 	if body != nil {
-		bodyReader = bytes.NewReader(body)
+		rdr = bytes.NewReader(body)
 	}
-	req := httptest.NewRequest(method, "http://tag.local"+path, bodyReader)
+	req := httptest.NewRequest(method, "http://tag.local"+path, rdr)
 	req.Host = "tag.local"
 	if method == http.MethodPut {
 		req.ContentLength = int64(len(body))
@@ -371,317 +365,379 @@ func (e *tieredAuthzEnv) doSigned(method, path string, body []byte, ak, sk strin
 			req.Header.Add(k, v)
 		}
 	}
-	if ak != "" {
-		h := sha256.Sum256(body)
-		payloadHash := hex.EncodeToString(h[:])
-		req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-		signer := v4.NewSigner()
-		if err := signer.SignHTTP(
-			req.Context(),
-			aws.Credentials{AccessKeyID: ak, SecretAccessKey: sk},
-			req,
-			payloadHash,
-			"s3",
-			e.region,
-			time.Now().UTC(),
-		); err != nil {
-			e.t.Fatalf("SignHTTP %s %s: %v", method, path, err)
-		}
+	h := sha256.Sum256(body)
+	payloadHash := hex.EncodeToString(h[:])
+	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+	if err := v4.NewSigner().SignHTTP(
+		req.Context(),
+		aws.Credentials{AccessKeyID: ak, SecretAccessKey: sk},
+		req,
+		payloadHash,
+		"s3",
+		e.region,
+		time.Now().UTC(),
+	); err != nil {
+		e.t.Fatalf("SignHTTP: %v", err)
 	}
+	return req
+}
+
+func (e *tieredAuthzEnv) doSigned(method, path string, body []byte, ak, sk string, extra http.Header) *httptest.ResponseRecorder {
+	e.t.Helper()
 	rec := httptest.NewRecorder()
-	e.router.ServeHTTP(rec, req)
+	e.router.ServeHTTP(rec, e.newSignedRequest(method, path, body, ak, sk, extra))
 	return rec
 }
 
-func TestTieredTransparentOperationScopedAuthz(t *testing.T) {
-	const (
-		bucket      = "test-bucket"
-		bucketB     = "other-bucket"
-		writerAK    = "tid_writer_0001"
-		writerSK    = "tsec_writer_0001"
-		readerAK    = "tid_reader_0002"
-		readerSK    = "tsec_reader_0002"
-		writeOnlyAK = "tid_writeonly_0003"
-		writeOnlySK = "tsec_writeonly_0003"
-		delOnlyAK   = "tid_delonly_0004"
-		delOnlySK   = "tsec_delonly_0004"
-		subresAK    = "tid_subres_0005"
-		subresSK    = "tsec_subres_0005"
-	)
-
-	env := newTieredAuthzEnv(t, 64)
-	env.upstream.addPrincipal(writerAK, writerSK, bucket, tieredAuthzPermissions{allowRead: true, allowWrite: true, allowDelete: true})
-	env.upstream.addPrincipal(writerAK, writerSK, bucketB, tieredAuthzPermissions{allowRead: true})
-	env.upstream.addPrincipal(readerAK, readerSK, bucket, tieredAuthzPermissions{allowRead: true})
-	env.upstream.addPrincipal(writeOnlyAK, writeOnlySK, bucket, tieredAuthzPermissions{allowWrite: true})
-	env.upstream.addPrincipal(delOnlyAK, delOnlySK, bucket, tieredAuthzPermissions{allowDelete: true})
-	env.upstream.addPrincipal(subresAK, subresSK, bucket, tieredAuthzPermissions{allowRead: true, allowTagging: true, allowCopyWrite: true})
-
-	// Seed an upstream-tier object (> 64 bytes) via writer: learns writer keys + AuthzWrite (not AuthzRead).
-	largeBody := bytes.Repeat([]byte("U"), 128)
-	if rec := env.doSigned(http.MethodPut, "/"+bucket+"/upstream-obj", largeBody, writerAK, writerSK, nil); rec.Code != http.StatusOK {
-		t.Fatalf("seed upstream-obj status = %d, want 200", rec.Code)
-	}
-	if !env.authz.IsAuthorizedFor(writerAK, bucket, auth.AuthzWrite) {
-		t.Fatal("writer did not receive AuthzWrite after 200 PUT")
-	}
-	if env.authz.IsAuthorizedFor(writerAK, bucket, auth.AuthzRead) || env.authz.IsAuthorizedFor(writerAK, bucket, auth.AuthzDelete) {
-		t.Fatal("PUT unexpectedly granted AuthzRead or AuthzDelete")
-	}
-	// Writer reads upstream-obj to also acquire AuthzRead for local-tier verification reads.
-	if rec := env.doSigned(http.MethodGet, "/"+bucket+"/upstream-obj", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK {
-		t.Fatalf("writer GET upstream-obj status = %d, want 200", rec.Code)
-	}
-	// Seed a second upstream-tier object in bucketB (via a dedicated bucketB writer) to test cross-bucket isolation.
-	env.upstream.addPrincipal("tid_writer_b", "tsec_writer_b", bucketB, tieredAuthzPermissions{allowRead: true, allowWrite: true, allowDelete: true})
-	if rec := env.doSigned(http.MethodPut, "/"+bucketB+"/b-upstream", largeBody, "tid_writer_b", "tsec_writer_b", nil); rec.Code != http.StatusOK {
-		t.Fatalf("seed bucketB upstream-obj status = %d, want 200", rec.Code)
-	}
-	if rec := env.doSigned(http.MethodPut, "/"+bucketB+"/b-local", []byte("bucket-b-local"), "tid_writer_b", "tsec_writer_b", nil); rec.Code != http.StatusOK {
-		t.Fatalf("seed bucketB local-obj status = %d, want 200", rec.Code)
-	}
-
-	// Writer now has AuthzWrite on test-bucket: small PUT must land directly on local tier with zero upstream hits.
-	env.upstream.resetHits()
-	if rec := env.doSigned(http.MethodPut, "/"+bucket+"/local-obj", []byte("legit-local"), writerAK, writerSK, nil); rec.Code != http.StatusOK {
-		t.Fatalf("writer local PUT status = %d, want 200", rec.Code)
-	}
-	if hits := env.upstream.hits(); hits != 0 {
-		t.Fatalf("write-authorized small PUT hit upstream %d times, want 0", hits)
-	}
-
-	// Helper to ensure reader has fresh AuthzRead on test-bucket before each mutation probe.
-	primeReader := func(t *testing.T) {
-		t.Helper()
-		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/upstream-obj", nil, readerAK, readerSK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("prime reader GET status = %d, want 200", rec.Code)
-		}
-		if !env.authz.IsAuthorizedFor(readerAK, bucket, auth.AuthzRead) {
-			t.Fatal("reader did not receive AuthzRead grant after 200 GET")
-		}
-		if env.authz.IsAuthorizedFor(readerAK, bucket, auth.AuthzWrite) || env.authz.IsAuthorizedFor(readerAK, bucket, auth.AuthzDelete) {
-			t.Fatal("reader unexpectedly received write or delete grant from GET")
-		}
-	}
-
-	t.Run("read_only_client_can_read_local_tier_with_zero_upstream_calls", func(t *testing.T) {
-		primeReader(t)
-		env.upstream.resetHits()
-		rec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, readerAK, readerSK, nil)
-		if rec.Code != http.StatusOK || rec.Body.String() != "legit-local" {
-			t.Fatalf("reader local GET = %d %q, want 200 %q", rec.Code, rec.Body.String(), "legit-local")
-		}
-		if hits := env.upstream.hits(); hits != 0 {
-			t.Fatalf("reader local GET hit upstream %d times, want 0", hits)
-		}
-	})
-
-	t.Run("read_only_put_local_tier_denied_and_object_intact", func(t *testing.T) {
-		primeReader(t)
-		rec := env.doSigned(http.MethodPut, "/"+bucket+"/local-obj", []byte("poisoned"), readerAK, readerSK, nil)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("read-only PUT /local-obj status = %d, want 403", rec.Code)
-		}
-		getRec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writerAK, writerSK, nil)
-		if getRec.Code != http.StatusOK || getRec.Body.String() != "legit-local" {
-			t.Fatalf("local-obj after denied PUT = %d %q, want 200 %q", getRec.Code, getRec.Body.String(), "legit-local")
-		}
-	})
-
-	t.Run("read_only_conditional_put_local_tier_denied_and_object_intact", func(t *testing.T) {
-		primeReader(t)
-		rec := env.doSigned(http.MethodPut, "/"+bucket+"/local-obj", []byte("poisoned-cond"), readerAK, readerSK, http.Header{
-			"If-Match": {"*"},
-		})
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("read-only conditional PUT /local-obj status = %d, want 403", rec.Code)
-		}
-		getRec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writerAK, writerSK, nil)
-		if getRec.Code != http.StatusOK || getRec.Body.String() != "legit-local" {
-			t.Fatalf("local-obj after denied conditional PUT = %d %q, want 200 %q", getRec.Code, getRec.Body.String(), "legit-local")
-		}
-	})
-
-	t.Run("read_only_delete_local_tier_denied_and_object_intact", func(t *testing.T) {
-		primeReader(t)
-		rec := env.doSigned(http.MethodDelete, "/"+bucket+"/local-obj", nil, readerAK, readerSK, nil)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("read-only DELETE /local-obj status = %d, want 403", rec.Code)
-		}
-		getRec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writerAK, writerSK, nil)
-		if getRec.Code != http.StatusOK || getRec.Body.String() != "legit-local" {
-			t.Fatalf("local-obj after denied DELETE = %d %q, want 200 %q", getRec.Code, getRec.Body.String(), "legit-local")
-		}
-	})
-
-	t.Run("read_only_cross_tier_put_denied_and_no_proxy_delete", func(t *testing.T) {
-		primeReader(t)
-		beforeDeletes := env.upstream.proxyDeletes()
-		rec := env.doSigned(http.MethodPut, "/"+bucket+"/upstream-obj", []byte("small-overwrite"), readerAK, readerSK, nil)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("read-only cross-tier PUT /upstream-obj status = %d, want 403", rec.Code)
-		}
-		if got := env.upstream.proxyDeletes(); got != beforeDeletes {
-			t.Fatalf("upstream received %d proxy-signed DELETEs, want 0", got-beforeDeletes)
-		}
-		if !env.upstream.hasObject("/" + bucket + "/upstream-obj") {
-			t.Fatal("upstream-obj was deleted from upstream after read-only PUT")
-		}
-	})
-
-	t.Run("anonymous_mutations_denied_and_local_object_intact", func(t *testing.T) {
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/local-obj", []byte("anon-poison"), "", "", nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("anonymous PUT /local-obj status = %d, want 403", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/local-obj", nil, "", "", nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("anonymous DELETE /local-obj status = %d, want 403", rec.Code)
-		}
-		getRec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writerAK, writerSK, nil)
-		if getRec.Code != http.StatusOK || getRec.Body.String() != "legit-local" {
-			t.Fatalf("local-obj after anonymous mutations = %d %q, want 200 %q", getRec.Code, getRec.Body.String(), "legit-local")
-		}
-	})
-
-	t.Run("write_only_client_cannot_read_or_delete_local_tier_but_can_put_locally", func(t *testing.T) {
-		// First PUT goes upstream to prove write permission and grant AuthzWrite.
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/wo-1", []byte("w1"), writeOnlyAK, writeOnlySK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("write-only first PUT status = %d, want 200", rec.Code)
-		}
-		// Second small PUT lands locally without upstream calls.
-		env.upstream.resetHits()
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/wo-2", []byte("w2"), writeOnlyAK, writeOnlySK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("write-only second PUT status = %d, want 200", rec.Code)
-		}
-		if hits := env.upstream.hits(); hits != 0 {
-			t.Fatalf("write-only second small PUT hit upstream %d times, want 0", hits)
-		}
-		// Write-only client must NOT be able to GET, HEAD, or DELETE local-tier objects.
-		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writeOnlyAK, writeOnlySK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("write-only GET /local-obj status = %d, want 403", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodHead, "/"+bucket+"/local-obj", nil, writeOnlyAK, writeOnlySK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("write-only HEAD /local-obj status = %d, want 403", rec.Code)
-		}
-		// Re-prime AuthzWrite (403 above revoked bucket grants).
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/wo-3", []byte("w3"), writeOnlyAK, writeOnlySK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("write-only re-prime PUT status = %d, want 200", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/local-obj", nil, writeOnlyAK, writeOnlySK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("write-only DELETE /local-obj status = %d, want 403", rec.Code)
-		}
-		getRec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writerAK, writerSK, nil)
-		if getRec.Code != http.StatusOK || getRec.Body.String() != "legit-local" {
-			t.Fatalf("local-obj after write-only DELETE = %d %q, want 200 %q", getRec.Code, getRec.Body.String(), "legit-local")
-		}
-	})
-
-	t.Run("delete_only_client_cannot_read_or_put_local_tier_but_can_delete_locally", func(t *testing.T) {
-		// Seed two local objects to delete.
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/del-target-1", []byte("d1"), writerAK, writerSK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("seed del-target-1 status = %d, want 200", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/del-target-2", []byte("d2"), writerAK, writerSK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("seed del-target-2 status = %d, want 200", rec.Code)
-		}
-		// First DELETE goes upstream to prove delete permission and grant AuthzDelete.
-		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/del-target-1", nil, delOnlyAK, delOnlySK, nil); rec.Code != http.StatusNoContent {
-			t.Fatalf("delete-only first DELETE status = %d, want 204", rec.Code)
-		}
-		// Delete-only client must NOT read or write local-tier objects.
-		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, delOnlyAK, delOnlySK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("delete-only GET /local-obj status = %d, want 403", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodHead, "/"+bucket+"/local-obj", nil, delOnlyAK, delOnlySK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("delete-only HEAD /local-obj status = %d, want 403", rec.Code)
-		}
-		// Re-prime AuthzDelete after 403 revocation so the PUT probe tests AuthzDelete-only state.
-		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/del-target-1", nil, delOnlyAK, delOnlySK, nil); rec.Code != http.StatusNoContent {
-			t.Fatalf("delete-only re-prime DELETE status = %d, want 204", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/local-obj", []byte("delonly-poison"), delOnlyAK, delOnlySK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("delete-only PUT /local-obj status = %d, want 403", rec.Code)
-		}
-		// Re-prime AuthzDelete after 403 revocation, then verify second local DELETE needs zero upstream hits.
-		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/del-target-1", nil, delOnlyAK, delOnlySK, nil); rec.Code != http.StatusNoContent {
-			t.Fatalf("delete-only re-prime DELETE status = %d, want 204", rec.Code)
-		}
-		env.upstream.resetHits()
-		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/del-target-2", nil, delOnlyAK, delOnlySK, nil); rec.Code != http.StatusNoContent {
-			t.Fatalf("delete-only second local DELETE status = %d, want 204", rec.Code)
-		}
-		if hits := env.upstream.hits(); hits != 0 {
-			t.Fatalf("delete-only second local DELETE hit upstream %d times, want 0", hits)
-		}
-	})
-
-	t.Run("subresource_put_delete_and_copy_do_not_grant_plain_write_or_delete", func(t *testing.T) {
-		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/upstream-obj", nil, subresAK, subresSK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("subres GET status = %d, want 200", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/upstream-obj?tagging", []byte("<Tagging/>"), subresAK, subresSK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("subres PUT ?tagging status = %d, want 200", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/copied-obj", nil, subresAK, subresSK, http.Header{"X-Amz-Copy-Source": {"/" + bucket + "/upstream-obj"}}); rec.Code != http.StatusOK {
-			t.Fatalf("subres CopyObject status = %d, want 200", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/upstream-obj?tagging", nil, subresAK, subresSK, nil); rec.Code != http.StatusNoContent {
-			t.Fatalf("subres DELETE ?tagging status = %d, want 204", rec.Code)
-		}
-		if env.authz.IsAuthorizedFor(subresAK, bucket, auth.AuthzWrite) || env.authz.IsAuthorizedFor(subresAK, bucket, auth.AuthzDelete) {
-			t.Fatal("subresource PUT/DELETE or CopyObject must not grant AuthzWrite or AuthzDelete")
-		}
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/local-obj", []byte("subres-poison"), subresAK, subresSK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("subres plain PUT /local-obj status = %d, want 403", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/local-obj", nil, subresAK, subresSK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("subres plain DELETE /local-obj status = %d, want 403", rec.Code)
-		}
-	})
-
-	t.Run("cross_bucket_write_grant_does_not_authorize_other_bucket", func(t *testing.T) {
-		// writerAK has R/W/D on test-bucket, but read-only on other-bucket.
-		if rec := env.doSigned(http.MethodGet, "/"+bucketB+"/b-upstream", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("writer GET other-bucket status = %d, want 200", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodPut, "/"+bucketB+"/b-local", []byte("cross-bucket-poison"), writerAK, writerSK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("cross-bucket PUT status = %d, want 403", rec.Code)
-		}
-		if rec := env.doSigned(http.MethodDelete, "/"+bucketB+"/b-local", nil, writerAK, writerSK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("cross-bucket DELETE status = %d, want 403", rec.Code)
-		}
-	})
-
-	t.Run("authorized_writer_cross_tier_put_cleans_up_upstream_and_revocation_clears_all_ops", func(t *testing.T) {
-		// Authorized writer overwrites upstream-obj with a small local object: must succeed locally
-		// and trigger proxy-signed conditional cleanup DELETE upstream.
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/upstream-obj", []byte("now-local"), writerAK, writerSK, nil); rec.Code != http.StatusOK {
-			t.Fatalf("authorized cross-tier PUT status = %d, want 200", rec.Code)
+func (e *tieredAuthzEnv) waitForLocalBody(bucket, key string) {
+	e.t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		meta, found, err := e.store.GetMeta(e.t.Context(), bucket, key)
+		if err == nil && found && meta != nil && !meta.BodyUpstream {
+			return
 		}
 		select {
-		case deletedPath := <-env.upstream.proxyDeleteDoneChan:
-			if deletedPath != "/"+bucket+"/upstream-obj" {
-				t.Fatalf("unexpected proxy-deleted path %q", deletedPath)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for authorized cross-tier upstream cleanup DELETE")
+		case <-deadline:
+			e.t.Fatalf("timed out waiting for %s/%s to re-tier into local cache", bucket, key)
+		case <-time.After(10 * time.Millisecond):
 		}
-		if env.upstream.hasObject("/" + bucket + "/upstream-obj") {
-			t.Fatal("upstream-obj still present upstream after authorized cross-tier cleanup")
+	}
+}
+
+func TestTieredTransparentAuthzEnforcesMutationsUpstream(t *testing.T) {
+	const (
+		bucket   = "authz-bucket"
+		writerAK = "tid_writer_01"
+		writerSK = "tsec_writer_01"
+		readerAK = "tid_reader_01"
+		readerSK = "tsec_reader_01"
+		prefixAK = "tid_prefix_01"
+		prefixSK = "tsec_prefix_01"
+	)
+
+	t.Run("read_only_client_cannot_mutate_local_or_delete_upstream", func(t *testing.T) {
+		env := newTieredAuthzEnv(t, 64)
+		env.upstream.addPrincipal(writerAK, writerSK, bucket, tieredAuthzPerms{allowRead: true, allowWrite: true, allowDelete: true})
+		env.upstream.addPrincipal(readerAK, readerSK, bucket, tieredAuthzPerms{allowRead: true})
+
+		// Seed both an upstream-tier (>64 B) and a re-tiered local-tier (<=64 B) object.
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/upstream-obj", bytes.Repeat([]byte("U"), 128), writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("seed upstream-obj = %d, want 200", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/local-obj", []byte("legit-local"), writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("seed local-obj = %d, want 200", rec.Code)
+		}
+		// Prime writer's read grant and trigger re-tier-on-read so local-obj lives in the local tier.
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("first GET local-obj = %d, want 200", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("validated GET local-obj = %d, want 200", rec.Code)
+		}
+		env.waitForLocalBody(bucket, "local-obj")
+
+		primeReader := func() {
+			if rec := env.doSigned(http.MethodGet, "/"+bucket+"/upstream-obj", nil, readerAK, readerSK, nil); rec.Code != http.StatusOK {
+				t.Fatalf("reader GET upstream-obj = %d, want 200", rec.Code)
+			}
+			if !env.authz.IsAuthorized(readerAK, bucket) {
+				t.Fatal("expected reader read grant in AuthzCache")
+			}
 		}
 
-		// Revoke writer's permissions upstream and trigger an upstream 403 via a forwarded op (large PUT).
-		env.upstream.setPermissions(writerAK, bucket, tieredAuthzPermissions{})
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/revoked-large", largeBody, writerAK, writerSK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("revoked large PUT status = %d, want 403", rec.Code)
+		// 1. Read-only PUT over local-tier object -> 403, local object intact.
+		primeReader()
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/local-obj", []byte("poisoned"), readerAK, readerSK, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("read-only PUT /local-obj = %d, want 403", rec.Code)
 		}
-		for _, op := range []auth.AuthzOperation{auth.AuthzRead, auth.AuthzWrite, auth.AuthzDelete} {
-			if env.authz.IsAuthorizedFor(writerAK, bucket, op) {
-				t.Fatalf("upstream 403 did not revoke %s grant", op)
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK || rec.Body.String() != "legit-local" {
+			t.Fatalf("GET local-obj after read-only PUT = (%d, %q), want (200, %q)", rec.Code, rec.Body.String(), "legit-local")
+		}
+
+		// 2. Read-only DELETE of local-tier object -> 403, local object intact.
+		primeReader()
+		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/local-obj", nil, readerAK, readerSK, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("read-only DELETE /local-obj = %d, want 403", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/local-obj", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK || rec.Body.String() != "legit-local" {
+			t.Fatalf("GET local-obj after read-only DELETE = (%d, %q), want (200, %q)", rec.Code, rec.Body.String(), "legit-local")
+		}
+
+		// 3. Read-only cross-tier small PUT over upstream-tier object -> 403, 0 proxy-signed deletes.
+		primeReader()
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/upstream-obj", []byte("small"), readerAK, readerSK, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("read-only cross-tier PUT /upstream-obj = %d, want 403", rec.Code)
+		}
+		if got := env.upstream.proxyDeleteCount(); got != 0 {
+			t.Fatalf("proxy-signed upstream DELETEs = %d, want 0", got)
+		}
+		if !env.upstream.hasObject("/" + bucket + "/upstream-obj") {
+			t.Fatal("upstream-obj was removed from upstream")
+		}
+	})
+
+	t.Run("prefix_scoped_writer_cannot_mutate_or_delete_outside_prefix", func(t *testing.T) {
+		env := newTieredAuthzEnv(t, 64)
+		env.upstream.addPrincipal(writerAK, writerSK, bucket, tieredAuthzPerms{allowRead: true, allowWrite: true, allowDelete: true})
+		env.upstream.addPrincipal(prefixAK, prefixSK, bucket, tieredAuthzPerms{
+			allowRead:    true,
+			allowWrite:   true,
+			allowDelete:  true,
+			writePrefix:  "alice/",
+			deletePrefix: "alice/",
+		})
+
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/bob/upstream", bytes.Repeat([]byte("B"), 128), writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("seed bob/upstream = %d, want 200", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/bob/local", []byte("bob-secret"), writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("seed bob/local = %d, want 200", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/bob/local", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("first GET bob/local = %d, want 200", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/bob/local", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("second GET bob/local = %d, want 200", rec.Code)
+		}
+		env.waitForLocalBody(bucket, "bob/local")
+
+		primePrefixReader := func() {
+			if rec := env.doSigned(http.MethodGet, "/"+bucket+"/bob/local", nil, prefixAK, prefixSK, nil); rec.Code != http.StatusOK {
+				t.Fatalf("prefix GET bob/local = %d, want 200", rec.Code)
+			}
+			if !env.authz.IsAuthorized(prefixAK, bucket) {
+				t.Fatal("expected prefix principal read grant in AuthzCache")
 			}
 		}
-		// Subsequent small local PUT must now be forwarded and denied.
-		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/local-obj", []byte("post-revoke"), writerAK, writerSK, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("post-revoke local PUT status = %d, want 403", rec.Code)
+
+		// Prime bucket-wide read grant AND execute allowed write/delete under alice/*.
+		primePrefixReader()
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/alice/ok", []byte("ok"), prefixAK, prefixSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("prefix PUT alice/ok = %d, want 200", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/alice/ok", nil, prefixAK, prefixSK, nil); rec.Code != http.StatusNoContent {
+			t.Fatalf("prefix DELETE alice/ok = %d, want 204", rec.Code)
+		}
+
+		// Mutations outside alice/* must all be denied 403 by upstream even with an active read grant.
+		primePrefixReader()
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/bob/local", []byte("tampered"), prefixAK, prefixSK, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("prefix PUT bob/local = %d, want 403", rec.Code)
+		}
+		primePrefixReader()
+		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/bob/local", nil, prefixAK, prefixSK, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("prefix DELETE bob/local = %d, want 403", rec.Code)
+		}
+		primePrefixReader()
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/bob/upstream", []byte("small"), prefixAK, prefixSK, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("prefix PUT bob/upstream = %d, want 403", rec.Code)
+		}
+		if got := env.upstream.proxyDeleteCount(); got != 0 {
+			t.Fatalf("proxy-signed upstream DELETEs = %d, want 0", got)
+		}
+		if !env.upstream.hasObject("/" + bucket + "/bob/upstream") {
+			t.Fatal("bob/upstream deleted from upstream")
+		}
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/bob/local", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK || rec.Body.String() != "bob-secret" {
+			t.Fatalf("bob/local after prefix attempts = (%d, %q), want (200, %q)", rec.Code, rec.Body.String(), "bob-secret")
+		}
+	})
+
+	t.Run("write_then_read_never_404s_and_retiers_for_local_reads", func(t *testing.T) {
+		env := newTieredAuthzEnv(t, 64)
+		env.upstream.addPrincipal(writerAK, writerSK, bucket, tieredAuthzPerms{allowRead: true, allowWrite: true, allowDelete: true})
+
+		// Write two small objects with no prior GET/HEAD (no cached AuthzRead).
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/first", []byte("one"), writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("PUT first = %d, want 200", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/second", []byte("two"), writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("PUT second = %d, want 200", rec.Code)
+		}
+		// Immediate read-back must succeed (never 404).
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/second", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK || rec.Body.String() != "two" {
+			t.Fatalf("immediate GET second = (%d, %q), want (200, %q)", rec.Code, rec.Body.String(), "two")
+		}
+		// Validated GET triggers re-tier-on-read; subsequent GET/HEAD serve locally with 0 upstream hits.
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/second", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK || rec.Body.String() != "two" {
+			t.Fatalf("second GET second = (%d, %q), want (200, %q)", rec.Code, rec.Body.String(), "two")
+		}
+		env.waitForLocalBody(bucket, "second")
+
+		hitsBefore := env.upstream.getHitCount("/" + bucket + "/second")
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/second", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK || rec.Body.String() != "two" {
+			t.Fatalf("local GET second = (%d, %q), want (200, %q)", rec.Code, rec.Body.String(), "two")
+		}
+		if rec := env.doSigned(http.MethodHead, "/"+bucket+"/second", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("local HEAD second = %d, want 200", rec.Code)
+		}
+		if hitsAfter := env.upstream.getHitCount("/" + bucket + "/second"); hitsAfter != hitsBefore {
+			t.Fatalf("local GET/HEAD after re-tier hit upstream %d times, want 0", hitsAfter-hitsBefore)
+		}
+	})
+
+	t.Run("conditional_puts_after_retier_delete_trailer_and_concurrent_large_put", func(t *testing.T) {
+		env := newTieredAuthzEnv(t, 64)
+		env.upstream.addPrincipal(writerAK, writerSK, bucket, tieredAuthzPerms{allowRead: true, allowWrite: true, allowDelete: true})
+
+		// Seed small object and re-tier it into the local tier.
+		put1 := env.doSigned(http.MethodPut, "/"+bucket+"/cond", []byte("v1"), writerAK, writerSK, nil)
+		if put1.Code != http.StatusOK {
+			t.Fatalf("PUT cond v1 = %d, want 200", put1.Code)
+		}
+		etag1 := put1.Header().Get("ETag")
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/cond", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("first GET cond = %d, want 200", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/cond", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK {
+			t.Fatalf("second GET cond = %d, want 200", rec.Code)
+		}
+		env.waitForLocalBody(bucket, "cond")
+
+		// If-None-Match: * on live re-tiered object -> 412, preserves v1.
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/cond", []byte("clobber"), writerAK, writerSK, http.Header{"If-None-Match": {"*"}}); rec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("If-None-Match:* on re-tiered object = %d, want 412", rec.Code)
+		}
+
+		// Matching If-Match on re-tiered object -> 200, updates to v2.
+		put2 := env.doSigned(http.MethodPut, "/"+bucket+"/cond", []byte("v2"), writerAK, writerSK, http.Header{"If-Match": {etag1}})
+		if put2.Code != http.StatusOK {
+			t.Fatalf("matching If-Match on re-tiered object = %d, want 200", put2.Code)
+		}
+		etag2 := put2.Header().Get("ETag")
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/cond", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK || rec.Body.String() != "v2" {
+			t.Fatalf("GET cond after If-Match = (%d, %q), want (200, %q)", rec.Code, rec.Body.String(), "v2")
+		}
+
+		// Matching If-Match with STREAMING-UNSIGNED-PAYLOAD-TRAILER forwards untouched and succeeds 200.
+		var sawUnsignedTrailerSha, sawUnsignedTrailerHdr string
+		env.upstream.setOnPut(func(path string, r *http.Request) {
+			if path == "/"+bucket+"/cond" {
+				sawUnsignedTrailerSha = r.Header.Get("X-Amz-Content-Sha256")
+				sawUnsignedTrailerHdr = r.Header.Get("X-Amz-Trailer")
+			}
+		})
+		wire := []byte("2\r\nv3\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n")
+		trailerReq := httptest.NewRequest(http.MethodPut, "http://tag.local/"+bucket+"/cond", bytes.NewReader(wire))
+		trailerReq.Host = "tag.local"
+		trailerReq.ContentLength = int64(len(wire))
+		trailerReq.Header.Set("Content-Length", fmt.Sprintf("%d", len(wire)))
+		trailerReq.Header.Set("Content-Encoding", "aws-chunked")
+		trailerReq.Header.Set("X-Amz-Decoded-Content-Length", "2")
+		trailerReq.Header.Set("X-Amz-Content-Sha256", proxy.StreamingUnsignedTrailerHash)
+		trailerReq.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+		trailerReq.Header.Set("If-Match", etag2)
+		if err := v4.NewSigner().SignHTTP(
+			trailerReq.Context(),
+			aws.Credentials{AccessKeyID: writerAK, SecretAccessKey: writerSK},
+			trailerReq,
+			proxy.StreamingUnsignedTrailerHash,
+			"s3",
+			env.region,
+			time.Now().UTC(),
+		); err != nil {
+			t.Fatalf("SignHTTP unsigned trailer: %v", err)
+		}
+		trailerRec := httptest.NewRecorder()
+		env.router.ServeHTTP(trailerRec, trailerReq)
+		if trailerRec.Code != http.StatusOK {
+			t.Fatalf("STREAMING-UNSIGNED-PAYLOAD-TRAILER If-Match = %d, want 200", trailerRec.Code)
+		}
+		if sawUnsignedTrailerSha != proxy.StreamingUnsignedTrailerHash || sawUnsignedTrailerHdr != "x-amz-checksum-crc32" {
+			t.Fatalf("upstream saw sha=%q trailer=%q, want untouched headers", sawUnsignedTrailerSha, sawUnsignedTrailerHdr)
+		}
+
+		// Forged STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER forwards untouched and is rejected 403 by upstream.
+		forgedWire := []byte("6;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\r\nforged\r\n0;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\r\nx-amz-checksum-crc32:AAAAAA==\r\nx-amz-trailer-signature:0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n")
+		forgedReq := httptest.NewRequest(http.MethodPut, "http://tag.local/"+bucket+"/cond", bytes.NewReader(forgedWire))
+		forgedReq.Host = "tag.local"
+		forgedReq.ContentLength = int64(len(forgedWire))
+		forgedReq.Header.Set("Content-Length", fmt.Sprintf("%d", len(forgedWire)))
+		forgedReq.Header.Set("Content-Encoding", "aws-chunked")
+		forgedReq.Header.Set("X-Amz-Decoded-Content-Length", "6")
+		forgedReq.Header.Set("X-Amz-Content-Sha256", proxy.StreamingPayloadHash+"-TRAILER")
+		forgedReq.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+		forgedReq.Header.Set("If-Match", trailerRec.Header().Get("ETag"))
+		if err := v4.NewSigner().SignHTTP(
+			forgedReq.Context(),
+			aws.Credentials{AccessKeyID: writerAK, SecretAccessKey: writerSK},
+			forgedReq,
+			proxy.StreamingPayloadHash+"-TRAILER",
+			"s3",
+			env.region,
+			time.Now().UTC(),
+		); err != nil {
+			t.Fatalf("SignHTTP forged trailer: %v", err)
+		}
+		forgedRec := httptest.NewRecorder()
+		env.router.ServeHTTP(forgedRec, forgedReq)
+		if forgedRec.Code != http.StatusForbidden {
+			t.Fatalf("forged STREAMING-*-TRAILER PUT = %d, want 403", forgedRec.Code)
+		}
+		env.upstream.setOnPut(nil)
+
+		// Delete the re-tiered object, then recreate with If-None-Match: * -> must succeed 200.
+		if rec := env.doSigned(http.MethodDelete, "/"+bucket+"/cond", nil, writerAK, writerSK, nil); rec.Code != http.StatusNoContent {
+			t.Fatalf("DELETE cond = %d, want 204", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodPut, "/"+bucket+"/cond", []byte("recreated"), writerAK, writerSK, http.Header{"If-None-Match": {"*"}}); rec.Code != http.StatusOK {
+			t.Fatalf("If-None-Match:* after DELETE = %d, want 200", rec.Code)
+		}
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/cond", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK || rec.Body.String() != "recreated" {
+			t.Fatalf("GET cond after recreate = (%d, %q), want (200, %q)", rec.Code, rec.Body.String(), "recreated")
+		}
+
+		// Concurrent small If-None-Match:* PUT racing a 128-byte large PUT cannot overwrite the large PUT.
+		atUpstream := make(chan struct{})
+		releaseSmall := make(chan struct{})
+		var gateOnce, relOnce sync.Once
+		release := func() { relOnce.Do(func() { close(releaseSmall) }) }
+		var seenUnconditional atomic.Int32
+		env.upstream.setOnPut(func(path string, r *http.Request) {
+			if path == "/"+bucket+"/race-key" && r.Header.Get("If-None-Match") == "*" {
+				gateOnce.Do(func() {
+					close(atUpstream)
+					<-releaseSmall
+				})
+			} else if path == "/"+bucket+"/race-key" && r.ContentLength < 64 {
+				seenUnconditional.Add(1)
+			}
+		})
+		smallReq := env.newSignedRequest(http.MethodPut, "/"+bucket+"/race-key", []byte("small-10bt"), writerAK, writerSK, http.Header{"If-None-Match": {"*"}})
+		smallCode := make(chan int, 1)
+		var wg sync.WaitGroup
+		t.Cleanup(func() {
+			release()
+			wg.Wait()
+		})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			env.router.ServeHTTP(rec, smallReq)
+			smallCode <- rec.Code
+		}()
+		select {
+		case <-atUpstream:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for small If-None-Match:* PUT at upstream")
+		}
+		largeBody := bytes.Repeat([]byte("L"), 128)
+		largeRec := env.doSigned(http.MethodPut, "/"+bucket+"/race-key", largeBody, writerAK, writerSK, nil)
+		if largeRec.Code != http.StatusOK {
+			t.Fatalf("concurrent large PUT = %d, want 200", largeRec.Code)
+		}
+		release()
+		wg.Wait()
+		if got := <-smallCode; got != http.StatusPreconditionFailed {
+			t.Fatalf("small conditional PUT losing race to large PUT = %d, want 412", got)
+		}
+		if seenUnconditional.Load() != 0 {
+			t.Fatalf("small conditional PUT was stripped to unconditional %d times, want 0", seenUnconditional.Load())
+		}
+		if rec := env.doSigned(http.MethodGet, "/"+bucket+"/race-key", nil, writerAK, writerSK, nil); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), largeBody) {
+			t.Fatalf("GET race-key = (%d, %d bytes), want (200, 128 bytes)", rec.Code, rec.Body.Len())
 		}
 	})
 }
