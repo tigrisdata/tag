@@ -1258,6 +1258,33 @@ func (s *Service) HandlePassthrough(w http.ResponseWriter, r *http.Request) erro
 	return s.forwarder.Forward(r.Context(), w, r)
 }
 
+// HandlePutObjectACL handles PUT /{bucket}/{object}?acl requests.
+// Unlike object-data mutations, it does not pre-invalidate before forwarding so
+// rejected or unauthorized ACL requests do not evict valid cached entries. Once
+// upstream confirms 2xx in proxy mode, it converges cache invalidation so a
+// revoked public-read ACL cannot keep serving anonymous reads from cache.
+// Tiered mode passes ACL requests through untouched because local metadata is
+// authoritative for existence and anonymous reads already forward to upstream.
+func (s *Service) HandlePutObjectACL(w http.ResponseWriter, r *http.Request) error {
+	if s.config.IsTiered() {
+		return s.forwarder.Forward(r.Context(), w, r)
+	}
+	bucket, key := ParseBucketKey(r)
+	log.Debug().Str("bucket", bucket).Str("key", key).Msg("HandlePutObjectACL")
+
+	rec := &statusRecorder{ResponseWriter: w}
+	err := s.forwarder.Forward(r.Context(), rec, r)
+
+	// Converge invalidation once upstream confirms 2xx, even if response-body
+	// delivery failed: the upstream ACL change already took effect, and a
+	// racing GET may have refilled pre-revocation public-read metadata.
+	if rec.wroteSuccess() && bucket != "" && key != "" && s.cache.IsEnabled() {
+		s.convergeInvalidation(context.Background(), bucket, key)
+	}
+
+	return err
+}
+
 // HandleCompleteMultipartUpload handles CompleteMultipartUpload with idempotency caching.
 // A fully captured successful response is cached for five seconds, bound to the
 // locally validated caller, and replayed only to that same principal for the exact

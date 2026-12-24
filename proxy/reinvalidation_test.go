@@ -12,11 +12,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	cacheclient "github.com/tigrisdata/ocache/client"
 	"github.com/tigrisdata/tag/cache"
 	"github.com/tigrisdata/tag/config"
+	"github.com/tigrisdata/tag/metrics"
 )
 
 // A GET that races an in-flight PUT can fetch the pre-PUT object and begin
@@ -616,4 +618,279 @@ func TestHandleDeleteObjects_StalledFenceReleasesResponseAtTimeout(t *testing.T)
 			}
 		}
 	})
+}
+
+type failingDeleteMetaClient struct {
+	cacheclient.CacheClient
+	metaKey        string
+	failUntilCount int32
+	attempts       atomic.Int32
+	err            error
+}
+
+func (c *failingDeleteMetaClient) Delete(ctx context.Context, key string) error {
+	if key == c.metaKey {
+		if c.attempts.Add(1) <= c.failUntilCount {
+			return c.err
+		}
+	}
+	return c.CacheClient.Delete(ctx, key)
+}
+
+func (c *failingDeleteMetaClient) DeleteIfVersion(ctx context.Context, key string, expected uint64) error {
+	if key == c.metaKey {
+		if c.attempts.Add(1) <= c.failUntilCount {
+			return c.err
+		}
+	}
+	return c.CacheClient.DeleteIfVersion(ctx, key, expected)
+}
+
+// A GET racing an in-flight PUT ?acl can capture a pre-revocation decision token
+// and either write stale public-read metadata mid-forward or try to commit it
+// after PUT ?acl returns 200. HandlePutObjectACL must converge invalidation in
+// both legacy (tombstone) and CAS (fenced version) coordinator modes so neither
+// race leaves stale public-read metadata cached.
+func TestHandlePutObjectACL_ReinvalidatesRacingRefill(t *testing.T) {
+	for _, legacy := range []bool{true, false} {
+		name := "cas"
+		if legacy {
+			name = "legacy"
+		}
+		t.Run(name, func(t *testing.T) {
+			const (
+				bucket = "acl-race-bucket"
+				key    = "public.txt"
+			)
+			cfg := config.NewDefault()
+			legacyVal := legacy
+			cfg.Cache.LegacyCoordination = &legacyVal
+			c := cache.NewCacheWithClient(cacheclient.NewMemoryCache(), &cfg.Cache)
+
+			// Seed initial public-read entry and capture a racing GET's pre-forward token.
+			initial := &cache.CachedObjectMeta{
+				Bucket: bucket, Key: key, ETag: `"v1"`, ACL: "public-read",
+				ContentLength: 5, StatusCode: http.StatusOK,
+			}
+			if err := c.PutWithMeta(context.Background(), bucket, key, initial, []byte("hello"), 60); err != nil {
+				t.Fatalf("seed cache: %v", err)
+			}
+			_, racingToken, _, tokErr := c.GetMetaWithVersion(context.Background(), bucket, key)
+			if tokErr != nil {
+				t.Fatalf("GetMetaWithVersion: %v", tokErr)
+			}
+
+			// Simulate a concurrent GET rewriting stale public-read metadata while
+			// PUT ?acl is in flight to upstream.
+			forward := func(_ context.Context, w http.ResponseWriter, r *http.Request) error {
+				b, k := ParseBucketKey(r)
+				stale := &cache.CachedObjectMeta{
+					Bucket: b, Key: k, ETag: `"v1"`, ACL: "public-read",
+					ContentLength: 5, StatusCode: http.StatusOK,
+				}
+				if err := c.PutWithMeta(context.Background(), b, k, stale, []byte("hello"), 60); err != nil {
+					t.Errorf("seed mid-forward refill: %v", err)
+				}
+				w.WriteHeader(http.StatusOK)
+				return nil
+			}
+			svc := NewService(&mockForwarder{forwardFunc: forward}, c, cfg)
+			t.Cleanup(func() { svc.Stop() })
+
+			r := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key+"?acl", nil)
+			w := httptest.NewRecorder()
+			if err := svc.HandlePutObjectACL(w, r); err != nil {
+				t.Fatalf("HandlePutObjectACL: %v", err)
+			}
+
+			if _, found, _ := c.GetMeta(context.Background(), bucket, key); found {
+				t.Fatal("stale public-read metadata survived 200 OK PUT ?acl")
+			}
+
+			// A late racing GET carrying the pre-revocation token must lose its
+			// version/tombstone precondition and must not resurrect public-read metadata.
+			lateMeta := &cache.CachedObjectMeta{
+				Bucket: bucket, Key: key, ETag: `"v1"`, ACL: "public-read",
+				ContentLength: 5, StatusCode: http.StatusOK,
+			}
+			wrote, err := c.PutMetaIfVersion(context.Background(), bucket, key, lateMeta, 60, racingToken)
+			if err != nil {
+				t.Fatalf("PutMetaIfVersion: %v", err)
+			}
+			if wrote {
+				t.Fatal("late racing GET resurrected stale public-read metadata after PUT ?acl fence")
+			}
+		})
+	}
+}
+
+func TestHandlePutObjectACL_ResponseCopyError(t *testing.T) {
+	copyErr := errors.New("response body delivery failed")
+	const (
+		bucket = "acl-copy-err-bucket"
+		key    = "obj.txt"
+	)
+
+	t.Run("2xx_invalidates_despite_copy_error", func(t *testing.T) {
+		svc, c := newTestService(&mockForwarder{forwardFunc: func(_ context.Context, w http.ResponseWriter, _ *http.Request) error {
+			w.WriteHeader(http.StatusOK)
+			return copyErr
+		}}, true)
+
+		meta := &cache.CachedObjectMeta{Bucket: bucket, Key: key, ETag: `"v1"`, ACL: "public-read", ContentLength: 4, StatusCode: http.StatusOK}
+		if err := c.PutWithMeta(context.Background(), bucket, key, meta, []byte("data"), 60); err != nil {
+			t.Fatalf("seed cache: %v", err)
+		}
+
+		r := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key+"?acl", nil)
+		w := httptest.NewRecorder()
+		if err := svc.HandlePutObjectACL(w, r); !errors.Is(err, copyErr) {
+			t.Fatalf("HandlePutObjectACL error = %v, want %v", err, copyErr)
+		}
+		if _, found, _ := c.GetMeta(context.Background(), bucket, key); found {
+			t.Error("stale entry survived confirmed 2xx PUT ?acl after response copy error")
+		}
+	})
+
+	t.Run("non_2xx_preserves_cache_on_copy_error", func(t *testing.T) {
+		svc, c := newTestService(&mockForwarder{forwardFunc: func(_ context.Context, w http.ResponseWriter, _ *http.Request) error {
+			w.WriteHeader(http.StatusForbidden)
+			return copyErr
+		}}, true)
+
+		meta := &cache.CachedObjectMeta{Bucket: bucket, Key: key, ETag: `"v1"`, ACL: "public-read", ContentLength: 4, StatusCode: http.StatusOK}
+		if err := c.PutWithMeta(context.Background(), bucket, key, meta, []byte("data"), 60); err != nil {
+			t.Fatalf("seed cache: %v", err)
+		}
+
+		r := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key+"?acl", nil)
+		w := httptest.NewRecorder()
+		if err := svc.HandlePutObjectACL(w, r); !errors.Is(err, copyErr) {
+			t.Fatalf("HandlePutObjectACL error = %v, want %v", err, copyErr)
+		}
+		if _, found, _ := c.GetMeta(context.Background(), bucket, key); !found {
+			t.Error("valid cached entry was evicted after rejected 403 PUT ?acl")
+		}
+	})
+
+	t.Run("pre_response_forward_error_preserves_cache", func(t *testing.T) {
+		dialErr := errors.New("upstream unreachable")
+		svc, c := newTestService(&mockForwarder{forwardFunc: func(_ context.Context, _ http.ResponseWriter, _ *http.Request) error {
+			return dialErr
+		}}, true)
+
+		meta := &cache.CachedObjectMeta{Bucket: bucket, Key: key, ETag: `"v1"`, ACL: "public-read", ContentLength: 4, StatusCode: http.StatusOK}
+		if err := c.PutWithMeta(context.Background(), bucket, key, meta, []byte("data"), 60); err != nil {
+			t.Fatalf("seed cache: %v", err)
+		}
+
+		r := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key+"?acl", nil)
+		w := httptest.NewRecorder()
+		if err := svc.HandlePutObjectACL(w, r); !errors.Is(err, dialErr) {
+			t.Fatalf("HandlePutObjectACL error = %v, want %v", err, dialErr)
+		}
+		if _, found, _ := c.GetMeta(context.Background(), bucket, key); !found {
+			t.Error("valid cached entry was evicted after pre-response transport error")
+		}
+	})
+}
+
+func TestHandlePutObjectACL_BackendDeleteErrorRetriesAndRecordsMetric(t *testing.T) {
+	const (
+		bucket = "acl-del-err-bucket"
+		key    = "obj.txt"
+	)
+
+	t.Run("transient_error_converges_on_retry", func(t *testing.T) {
+		cfg := config.NewDefault()
+		client := &failingDeleteMetaClient{
+			CacheClient:    cacheclient.NewMemoryCache(),
+			metaKey:        cache.MakeMetaKey(bucket, key),
+			failUntilCount: 1,
+			err:            errors.New("transient backend error"),
+		}
+		c := cache.NewCacheWithClient(client, &cfg.Cache)
+		meta := &cache.CachedObjectMeta{Bucket: bucket, Key: key, ETag: `"v1"`, ACL: "public-read", ContentLength: 4, StatusCode: http.StatusOK}
+		if err := c.PutWithMeta(context.Background(), bucket, key, meta, []byte("data"), 60); err != nil {
+			t.Fatalf("seed cache: %v", err)
+		}
+
+		svc := NewService(&mockForwarder{forwardFunc: func(_ context.Context, w http.ResponseWriter, _ *http.Request) error {
+			w.WriteHeader(http.StatusOK)
+			return nil
+		}}, c, cfg)
+		t.Cleanup(func() { svc.Stop() })
+
+		r := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key+"?acl", nil)
+		w := httptest.NewRecorder()
+		if err := svc.HandlePutObjectACL(w, r); err != nil {
+			t.Fatalf("HandlePutObjectACL: %v", err)
+		}
+		if client.attempts.Load() != 2 {
+			t.Fatalf("delete attempts = %d, want 2 (initial failure + immediate retry)", client.attempts.Load())
+		}
+		if _, found, _ := c.GetMeta(context.Background(), bucket, key); found {
+			t.Error("stale metadata survived after retry succeeded")
+		}
+	})
+
+	t.Run("persistent_error_records_delete_error_metric", func(t *testing.T) {
+		cfg := config.NewDefault()
+		client := &failingDeleteMetaClient{
+			CacheClient:    cacheclient.NewMemoryCache(),
+			metaKey:        cache.MakeMetaKey(bucket, key),
+			failUntilCount: 10,
+			err:            errors.New("persistent backend error"),
+		}
+		c := cache.NewCacheWithClient(client, &cfg.Cache)
+		meta := &cache.CachedObjectMeta{Bucket: bucket, Key: key, ETag: `"v1"`, ACL: "public-read", ContentLength: 4, StatusCode: http.StatusOK}
+		if err := c.PutWithMeta(context.Background(), bucket, key, meta, []byte("data"), 60); err != nil {
+			t.Fatalf("seed cache: %v", err)
+		}
+
+		svc := NewService(&mockForwarder{forwardFunc: func(_ context.Context, w http.ResponseWriter, _ *http.Request) error {
+			w.WriteHeader(http.StatusOK)
+			return nil
+		}}, c, cfg)
+		t.Cleanup(func() { svc.Stop() })
+
+		errBefore := testutil.ToFloat64(metrics.CacheOperations.WithLabelValues("delete", "error"))
+		okBefore := testutil.ToFloat64(metrics.CacheOperations.WithLabelValues("delete", "success"))
+
+		r := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+key+"?acl", nil)
+		w := httptest.NewRecorder()
+		if err := svc.HandlePutObjectACL(w, r); err != nil {
+			t.Fatalf("HandlePutObjectACL: %v", err)
+		}
+		errAfter := testutil.ToFloat64(metrics.CacheOperations.WithLabelValues("delete", "error"))
+		okAfter := testutil.ToFloat64(metrics.CacheOperations.WithLabelValues("delete", "success"))
+		if errAfter-errBefore != 2 {
+			t.Errorf("delete error metric delta = %v, want 2", errAfter-errBefore)
+		}
+		if okAfter != okBefore {
+			t.Errorf("delete success metric changed by %v on persistent failure, want 0", okAfter-okBefore)
+		}
+	})
+}
+
+func TestHandlePutObjectACL_CacheDisabledForwardsCleanly(t *testing.T) {
+	var called atomic.Int32
+	svc, _ := newTestService(&mockForwarder{forwardFunc: func(_ context.Context, w http.ResponseWriter, _ *http.Request) error {
+		called.Add(1)
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}}, false)
+
+	delBefore := testutil.ToFloat64(metrics.CacheOperations.WithLabelValues("delete", "success"))
+	r := httptest.NewRequest(http.MethodPut, "/acl-disabled-bucket/obj.txt?acl", nil)
+	w := httptest.NewRecorder()
+	if err := svc.HandlePutObjectACL(w, r); err != nil {
+		t.Fatalf("HandlePutObjectACL: %v", err)
+	}
+	if called.Load() != 1 || w.Code != http.StatusOK {
+		t.Fatalf("forward result = (called=%d, status=%d), want (1, 200)", called.Load(), w.Code)
+	}
+	if delAfter := testutil.ToFloat64(metrics.CacheOperations.WithLabelValues("delete", "success")); delAfter != delBefore {
+		t.Errorf("cache-disabled PUT ?acl incremented delete metric by %v", delAfter-delBefore)
+	}
 }
