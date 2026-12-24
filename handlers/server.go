@@ -725,6 +725,10 @@ func (s *Server) handleObjectACL(w http.ResponseWriter, r *http.Request) {
 	if !validateBucketName(w, r) {
 		return
 	}
+	if r.Method == http.MethodPut {
+		handleWithError(w, r, s.service.HandlePutObjectACL)
+		return
+	}
 	handleWithError(w, r, s.service.HandlePassthrough)
 }
 
