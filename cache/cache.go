@@ -3,6 +3,8 @@ package cache
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -58,6 +60,9 @@ type Cache struct {
 	// maxDiskUsage is the configured disk cap (0 = none); DiskUsageRatio
 	// reports tracked usage against it when the client can report usage.
 	maxDiskUsage int64
+	// populateWindowTTL bounds the longest in-flight populate so bucket
+	// public-read revocation epochs outlive both existing metadata and racing fills.
+	populateWindowTTL int64
 }
 
 // ErrPopulateShed reports a body write the OWNING store refused because it is
@@ -134,18 +139,20 @@ func NewCacheWithClient(client cacheclient.CacheClient, cfg *config.CacheConfig)
 		sizeThreshold = cfg.SizeThreshold
 		maxDiskUsage = cfg.MaxDiskUsageBytes
 	}
+	populateWindowTTL := TombstoneTTLSeconds(sizeThreshold)
 	var coord metaCoordinator
 	if legacy {
-		coord = &legacyCoordinator{client: client, tombstoneTTL: TombstoneTTLSeconds(sizeThreshold)}
+		coord = &legacyCoordinator{client: client, tombstoneTTL: populateWindowTTL}
 	} else {
 		coord = &casCoordinator{client: client}
 	}
 	return &Cache{
-		client:       client,
-		defaultTTL:   ttl,
-		enabled:      enabled,
-		coord:        coord,
-		maxDiskUsage: maxDiskUsage,
+		client:            client,
+		defaultTTL:        ttl,
+		enabled:           enabled,
+		coord:             coord,
+		maxDiskUsage:      maxDiskUsage,
+		populateWindowTTL: populateWindowTTL,
 	}
 }
 
@@ -906,6 +913,102 @@ func (c *Cache) PutMetaIfVersion(
 		return false, err
 	}
 	return c.putMetaVersioned(ctx, bucket, key, metaKey, metaBytes, int64(ttl), expected)
+}
+
+// ============================================================================
+// Bucket public-read revocation epochs
+// ============================================================================
+
+// bucketPublicReadEpochTTL returns a TTL for a bucket public-read revocation
+// epoch that strictly outlives both pre-revocation metadata (defaultTTL) and
+// any in-flight populate that started before revocation (populateWindowTTL + defaultTTL).
+func (c *Cache) bucketPublicReadEpochTTL() int64 {
+	ttl := c.defaultTTL
+	if ttl <= 0 {
+		ttl = int64(config.DefaultCacheTTL.Seconds())
+	}
+	window := c.populateWindowTTL
+	if window <= 0 {
+		window = MinTombstoneTTLSeconds
+	}
+	return ttl + window
+}
+
+// GetBucketPublicReadEpoch returns the current public-read revocation epoch for
+// bucket. A genuinely absent key returns (0, nil). Any backend read failure,
+// routing error, or malformed value returns a non-nil error so callers fail
+// closed rather than assuming no revocation occurred.
+func (c *Cache) GetBucketPublicReadEpoch(ctx context.Context, bucket string) (uint64, error) {
+	if !c.IsEnabled() || c.client == nil || bucket == "" {
+		return 0, nil
+	}
+	data, err := c.client.Get(ctx, MakeBucketPublicReadEpochKey(bucket))
+	if err != nil {
+		if data == nil && isTypedNotFoundError(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read bucket public-read epoch for %s: %w", bucket, err)
+	}
+	if data == nil {
+		return 0, nil
+	}
+	if len(data) != 8 {
+		return 0, fmt.Errorf("malformed bucket public-read epoch for %s: got %d bytes, want 8", bucket, len(data))
+	}
+	epoch := binary.BigEndian.Uint64(data)
+	if epoch == 0 {
+		return 0, fmt.Errorf("malformed bucket public-read epoch for %s: zero epoch", bucket)
+	}
+	return epoch, nil
+}
+
+// RevokeBucketPublicRead advances bucket's public-read revocation epoch to a
+// fresh non-zero random token so previously cached public-read entries for
+// bucket are no longer served anonymously across the cluster.
+func (c *Cache) RevokeBucketPublicRead(ctx context.Context, bucket string) (uint64, error) {
+	if !c.IsEnabled() || c.client == nil || bucket == "" {
+		return 0, nil
+	}
+	prev, _ := c.GetBucketPublicReadEpoch(ctx, bucket)
+	next, err := newBucketPublicReadEpoch(prev)
+	if err != nil {
+		return 0, err
+	}
+	var data [8]byte
+	binary.BigEndian.PutUint64(data[:], next)
+	if err := c.client.Put(ctx, MakeBucketPublicReadEpochKey(bucket), data[:], c.bucketPublicReadEpochTTL()); err != nil {
+		return 0, fmt.Errorf("write bucket public-read epoch for %s: %w", bucket, err)
+	}
+	return next, nil
+}
+
+func newBucketPublicReadEpoch(prev uint64) (uint64, error) {
+	const maxAttempts = 16
+	var buf [8]byte
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return 0, fmt.Errorf("generate bucket public-read epoch: %w", err)
+		}
+		v := binary.BigEndian.Uint64(buf[:])
+		if v != 0 && v != prev {
+			return v, nil
+		}
+	}
+	return 0, fmt.Errorf("generate bucket public-read epoch: exhausted %d attempts without a distinct non-zero token", maxAttempts)
+}
+
+// isTypedNotFoundError reports only explicit gRPC or storage NotFound errors.
+// Unlike isNotFoundError, it never matches arbitrary text containing "not found"
+// (such as routing errors like ErrNodeNotFound), so revocation checks fail closed.
+func isTypedNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if status.Code(err) == codes.NotFound {
+		return true
+	}
+	var storageErr *ocachestorageerrors.StorageError
+	return errors.As(err, &storageErr) && storageErr.GetType() == ocachestorageerrors.TypeNotFound
 }
 
 // ============================================================================

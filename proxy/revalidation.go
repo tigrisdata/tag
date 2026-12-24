@@ -47,6 +47,10 @@ func (s *Service) revalidateAndServe(
 		Bool("anonymous", anonymous).
 		Msg("Revalidating cached object with upstream")
 
+	// Capture decision-time bucket public-read epoch before the anonymous
+	// conditional GET so a revocation landing mid-fetch fences the repopulate.
+	publicEpoch, publicEpochOK := s.capturePublicReadEpoch(ctx, bucket, anonymous)
+
 	// Send conditional GET to upstream (includes Range header if present).
 	// Uses the parent context (not a separate timeout) to avoid truncating body
 	// streaming for large objects. The httpClient has its own 5-minute timeout.
@@ -83,7 +87,7 @@ func (s *Service) revalidateAndServe(
 		return s.forwardAfterCacheMiss(ctx, w, r, bucket, key, meta.ETag, revalErr, start)
 	case http.StatusOK:
 		// Full-object response (no range or upstream ignored range)
-		return s.handleRevalidation200(ctx, w, r, bucket, key, meta.ETag, anonymous, resp, start)
+		return s.handleRevalidation200(ctx, w, r, bucket, key, meta.ETag, anonymous, publicEpoch, publicEpochOK, resp, start)
 	case http.StatusPartialContent:
 		// Range response — object changed, upstream returned only the requested range
 		return s.handleRevalidation206Range(ctx, w, r, bucket, key, accessKey, secretKey, meta.ETag, resp, start)
@@ -338,6 +342,8 @@ func (s *Service) handleRevalidation200(
 	r *http.Request,
 	bucket, key, staleETag string,
 	anonymous bool,
+	publicEpoch uint64,
+	publicEpochOK bool,
 	resp *http.Response,
 	start time.Time,
 ) error {
@@ -346,16 +352,20 @@ func (s *Service) handleRevalidation200(
 
 	// Build new metadata from upstream response
 	newMeta := cache.MetaFromHTTPHeaders(bucket, key, resp.StatusCode, resp.Header)
-	if anonymous && newMeta.ACL == "" {
-		// Upstream served 200 to an unsigned request, confirming the new version is
-		// publicly readable (e.g., via bucket-level public access without X-Amz-Acl).
-		// Record public-read on cached metadata only — never mutate resp.Header.
-		newMeta.ACL = "public-read"
+	if anonymous {
+		if newMeta.ACL == "" {
+			// Upstream served 200 to an unsigned request, confirming the new version is
+			// publicly readable (e.g., via bucket-level public access without X-Amz-Acl).
+			// Record public-read on cached metadata only — never mutate resp.Header.
+			newMeta.ACL = "public-read"
+		}
+		newMeta.PublicReadEpoch = publicEpoch
 	}
 
 	// Check if the new object should be cached
 	shouldCache := newMeta.IsCacheable(s.config.Cache.SizeThreshold) &&
 		s.cache.IsEnabled() &&
+		publicEpochOK &&
 		!s.hasNoCacheHeaders(resp.Header)
 
 	// Always delete the stale cache entry when upstream confirms the object

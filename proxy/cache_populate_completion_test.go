@@ -154,6 +154,7 @@ func TestSetupCacheListener_PublishesWhenHeadersReadyAtRequestCancellation(t *te
 		false,
 		svc.populateWeight(int64(len(body))),
 		cache.VersionAny,
+		0,
 	)
 	if cacheErrCh == nil {
 		t.Fatal("setupCacheListener did not create a cache listener")

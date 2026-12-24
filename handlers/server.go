@@ -651,6 +651,25 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 	handleWithError(w, r, handler)
 }
 
+// isBucketAccessMutationRequest reports whether a request routed to
+// handleBucket mutates bucket-level access control (PublicAccessBlock,
+// OwnershipControls, or DeleteBucket).
+func isBucketAccessMutationRequest(r *http.Request) bool {
+	q := r.URL.Query()
+	if q.Has("publicAccessBlock") || q.Has("ownershipControls") {
+		return r.Method == http.MethodPut || r.Method == http.MethodDelete
+	}
+	if r.Method == http.MethodDelete {
+		for k := range q {
+			if !strings.EqualFold(k, "x-id") && !strings.HasPrefix(strings.ToLower(k), "x-amz-") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // handleBucket handles basic bucket operations.
 func (s *Server) handleBucket(w http.ResponseWriter, r *http.Request) {
 	if !validateBucketName(w, r) {
@@ -658,7 +677,13 @@ func (s *Server) handleBucket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.Method {
-	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete:
+	case http.MethodGet, http.MethodHead:
+		handleWithError(w, r, s.service.HandlePassthrough)
+	case http.MethodPut, http.MethodDelete:
+		if isBucketAccessMutationRequest(r) {
+			handleWithError(w, r, s.service.HandleBucketAccessMutation)
+			return
+		}
 		handleWithError(w, r, s.service.HandlePassthrough)
 	default:
 		s3err.WriteError(w, r, s3err.ErrMethodNotAllowed)
@@ -741,6 +766,10 @@ func (s *Server) handleBucketACL(w http.ResponseWriter, r *http.Request) {
 	if !validateBucketName(w, r) {
 		return
 	}
+	if r.Method == http.MethodPut {
+		handleWithError(w, r, s.service.HandleBucketAccessMutation)
+		return
+	}
 	handleWithError(w, r, s.service.HandlePassthrough)
 }
 
@@ -755,6 +784,10 @@ func (s *Server) handleBucketLifecycle(w http.ResponseWriter, r *http.Request) {
 // handleBucketPolicy handles bucket policy operations.
 func (s *Server) handleBucketPolicy(w http.ResponseWriter, r *http.Request) {
 	if !validateBucketName(w, r) {
+		return
+	}
+	if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+		handleWithError(w, r, s.service.HandleBucketAccessMutation)
 		return
 	}
 	handleWithError(w, r, s.service.HandlePassthrough)

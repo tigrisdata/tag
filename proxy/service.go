@@ -937,7 +937,7 @@ func (s *Service) HandleHeadObject(w http.ResponseWriter, r *http.Request) error
 	if (result == AuthValidated || isAnonymous) && !bypassCache && s.cache.IsEnabled() {
 		meta, found, cacheErr := s.cache.GetMeta(ctx, bucket, key)
 		cacheHit := cacheErr == nil && found && meta != nil
-		if cacheHit && isAnonymous && !meta.IsPublicRead() {
+		if cacheHit && (isAnonymous || (meta.IsPublicRead() && hasNoAuthCredentials(r))) && !s.isPublicReadAllowed(ctx, bucket, meta) {
 			cacheHit = false
 			log.Debug().Str("bucket", bucket).Str("key", key).Msg("Skipping HEAD cache for anonymous request - object not public")
 		}
@@ -1255,6 +1255,127 @@ func (s *Service) warmToken(ctx context.Context, bucket, key string) (uint64, bo
 		return 0, false
 	}
 	return tok, true
+}
+
+// bucketRevocationTimeout bounds a bucket-level public-read epoch update after
+// upstream confirms a 2xx policy or ACL mutation.
+const bucketRevocationTimeout = 10 * time.Second
+
+// isPublicReadAllowed reports whether meta may be served to an anonymous caller.
+// It verifies both the entry's public-read ACL and the bucket's current
+// public-read revocation epoch, failing closed on cache read errors.
+// Authenticated callers never invoke this helper.
+func (s *Service) isPublicReadAllowed(ctx context.Context, bucket string, meta *cache.CachedObjectMeta) bool {
+	if meta == nil || !meta.IsPublicRead() {
+		return false
+	}
+	epoch, err := s.cache.GetBucketPublicReadEpoch(ctx, bucket)
+	if err != nil {
+		log.Debug().Err(err).Str("bucket", bucket).Str("key", meta.Key).
+			Msg("Skipping anonymous cache hit - bucket public-read epoch unavailable")
+		return false
+	}
+	return meta.PublicReadEpoch == epoch
+}
+
+// capturePublicReadEpoch reads the bucket's decision-time public-read epoch
+// before an anonymous upstream fetch. Non-anonymous callers return (0, true)
+// without touching the cache. On a cache read failure for an anonymous caller,
+// ok is false so the caller skips caching an un-fenced public-read entry.
+func (s *Service) capturePublicReadEpoch(ctx context.Context, bucket string, anonymous bool) (uint64, bool) {
+	if !anonymous || !s.cache.IsEnabled() {
+		return 0, true
+	}
+	epoch, err := s.cache.GetBucketPublicReadEpoch(ctx, bucket)
+	if err != nil {
+		log.Debug().Err(err).Str("bucket", bucket).
+			Msg("Skipping anonymous cache populate - bucket public-read epoch unavailable")
+		return 0, false
+	}
+	return epoch, true
+}
+
+// convergeBucketPublicReadRevocation advances bucket's public-read revocation
+// epoch after upstream confirms a 2xx access mutation, with one immediate retry
+// to absorb transient backend errors (matching convergeInvalidation).
+func (s *Service) convergeBucketPublicReadRevocation(ctx context.Context, bucket string) {
+	if !s.cache.IsEnabled() || bucket == "" {
+		return
+	}
+	revCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bucketRevocationTimeout)
+	defer cancel()
+	if _, err := s.cache.RevokeBucketPublicRead(revCtx, bucket); err == nil {
+		metrics.RecordCacheOperation("delete", "success")
+		return
+	}
+	if _, err := s.cache.RevokeBucketPublicRead(revCtx, bucket); err != nil {
+		metrics.RecordCacheOperation("delete", "error")
+		log.Warn().Err(err).Str("bucket", bucket).
+			Msg("Bucket public-read cache revocation failed after retry; cached public entries may serve until TTL")
+		return
+	}
+	metrics.RecordCacheOperation("delete", "success")
+}
+
+// bucketAccessRevokingWriter wraps http.ResponseWriter to advance the bucket's
+// public-read revocation epoch before committing a confirmed 2xx status to the
+// client. Direct streaming is preserved without buffering, non-2xx responses
+// never trigger revocation, and a later downstream body-write error still
+// retains the confirmed-success revocation.
+type bucketAccessRevokingWriter struct {
+	http.ResponseWriter
+	headerWritten bool
+	revoke        func()
+}
+
+func (w *bucketAccessRevokingWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if !w.headerWritten {
+		w.headerWritten = true
+		if code >= 200 && code < 300 {
+			w.revoke()
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *bucketAccessRevokingWriter) Write(b []byte) (int, error) {
+	if !w.headerWritten {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *bucketAccessRevokingWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *bucketAccessRevokingWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// HandleBucketAccessMutation forwards a bucket-level access mutation
+// (PutBucketPolicy, DeleteBucketPolicy, PutBucketAcl, PutPublicAccessBlock,
+// PutBucketOwnershipControls, DeleteBucket) and, on a confirmed 2xx upstream
+// response, advances the bucket's public-read revocation epoch so previously
+// cached objects are no longer served anonymously from cache.
+func (s *Service) HandleBucketAccessMutation(w http.ResponseWriter, r *http.Request) error {
+	bucket, _ := ParseBucketKey(r)
+	if !s.cache.IsEnabled() || bucket == "" {
+		return s.forwarder.Forward(r.Context(), w, r)
+	}
+	rw := &bucketAccessRevokingWriter{
+		ResponseWriter: w,
+		revoke: func() {
+			s.convergeBucketPublicReadRevocation(r.Context(), bucket)
+		},
+	}
+	return s.forwarder.Forward(r.Context(), rw, r)
 }
 
 // HandlePassthrough handles requests that are passed through without caching.
