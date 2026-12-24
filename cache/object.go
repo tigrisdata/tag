@@ -15,10 +15,11 @@ import (
 
 const (
 	// Cache key prefixes for separate metadata and body storage
-	metaKeyPrefix  = "meta|"
-	bodyKeyPrefix  = "body|"
-	blockKeyPrefix = "blk|"
-	tombKeyPrefix  = "tomb|"
+	metaKeyPrefix                  = "meta|"
+	bodyKeyPrefix                  = "body|"
+	blockKeyPrefix                 = "blk|"
+	tombKeyPrefix                  = "tomb|"
+	bucketPublicReadEpochKeyPrefix = "pubepoch|"
 )
 
 // BlockSpan records an inclusive range of block indexes.
@@ -104,6 +105,12 @@ type CachedObjectMeta struct {
 	// outlive its blocks. 0 (entries written before the field existed) means the age is
 	// unknown and no lifetime-sensitive rewrite is allowed.
 	CachedAt int64 `json:"cached_at,omitempty"`
+	// PublicReadEpoch binds a cached public-read entry to the bucket's public-read
+	// revocation epoch observed before the upstream fetch that authorized anonymous
+	// reading. 0 represents a bucket with no recorded revocation epoch; once a
+	// bucket access mutation advances the bucket's epoch to a non-zero token, any
+	// entry carrying an older epoch is no longer served anonymously from cache.
+	PublicReadEpoch uint64 `json:"public_read_epoch,omitempty"`
 }
 
 // MetaFromHTTPHeaders builds CachedObjectMeta from S3 response headers.
@@ -389,6 +396,12 @@ func DecodeMeta(data []byte) (*CachedObjectMeta, error) {
 		meta.ContentLength = -1
 	}
 	return &meta, nil
+}
+
+// MakeBucketPublicReadEpochKey creates the cache key for a bucket's public-read
+// revocation epoch.
+func MakeBucketPublicReadEpochKey(bucket string) string {
+	return bucketPublicReadEpochKeyPrefix + bucket
 }
 
 // MakeTombstoneKey creates the cache key for legacy invalidation tombstones

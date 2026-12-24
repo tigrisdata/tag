@@ -157,7 +157,8 @@ func (s *Service) HandleGetObject(w http.ResponseWriter, r *http.Request) error 
 		meta, found, cacheErr := s.cache.GetMeta(ctx, bucket, key)
 		cacheHit := cacheErr == nil && found && meta != nil
 		// Anonymous requests can only be served from cache if the object's ACL allows it
-		if cacheHit && isAnonymous && !meta.IsPublicRead() {
+		// and the entry matches the bucket's current public-read revocation epoch.
+		if cacheHit && (isAnonymous || (meta.IsPublicRead() && hasNoAuthCredentials(r))) && !s.isPublicReadAllowed(ctx, bucket, meta) {
 			cacheHit = false
 			log.Debug().Str("bucket", bucket).Str("key", key).Msg("Skipping cache for anonymous request - object not public")
 		}
@@ -436,6 +437,12 @@ func (s *Service) streamFromUpstream(
 	// failure is not populating at all: tokenOK gates the cache listener below.
 	tokenOK := tokErr == nil
 
+	// For anonymous reads, also capture the bucket's public-read epoch BEFORE
+	// issuing the upstream fetch so a bucket policy/ACL revocation landing
+	// while this response streams fences the resulting cached entry.
+	anonymous := hasNoAuthCredentials(r)
+	publicEpoch, publicEpochOK := s.capturePublicReadEpoch(ctx, bucket, anonymous)
+
 	// Execute upstream request
 	resp, err := s.forwarder.DoRequestWithCreds(ctx, r, accessKey, secretKey)
 	if err != nil {
@@ -451,6 +458,7 @@ func (s *Service) streamFromUpstream(
 	shouldCache := resp.StatusCode == http.StatusOK &&
 		s.cache.IsEnabled() &&
 		tokenOK &&
+		publicEpochOK &&
 		!s.hasNoCacheHeaders(resp.Header) &&
 		s.isWithinSizeThreshold(resp)
 
@@ -460,14 +468,14 @@ func (s *Service) streamFromUpstream(
 		// Reserve against the memory budget by the object's actual size (capped at
 		// the buffer ceiling), so small objects don't each reserve the worst case.
 		weight := s.populateWeight(resp.ContentLength)
-		_, cacheErrCh = s.setupCacheListener(ctx, bucket, key, broadcaster, false, weight, expected)
+		_, cacheErrCh = s.setupCacheListener(ctx, bucket, key, broadcaster, false, weight, expected, publicEpoch)
 	}
 
 	// If an anonymous GET succeeded and Tigris didn't set an explicit per-object ACL,
 	// the object inherits public access from the bucket. Record this so subsequent
 	// anonymous requests can be served from cache.
 	if resp.StatusCode == http.StatusOK &&
-		hasNoAuthCredentials(r) &&
+		anonymous &&
 		resp.Header.Get("X-Amz-Acl") == "" {
 		resp.Header.Set("X-Amz-Acl", "public-read")
 	}
@@ -853,6 +861,9 @@ func (s *Service) handleRangeWithBackgroundCache(
 	startTime time.Time,
 	xCache string,
 ) error {
+	anonymous := hasNoAuthCredentials(r)
+	publicEpoch, publicEpochOK := s.capturePublicReadEpoch(ctx, bucket, anonymous)
+
 	// Forward the Range request directly to client (low latency)
 	resp, err := s.forwarder.DoRequestWithCreds(ctx, r, accessKey, secretKey)
 	if err != nil {
@@ -900,34 +911,39 @@ func (s *Service) handleRangeWithBackgroundCache(
 		!s.hasNoCacheHeaders(resp.Header)
 
 	if blockEligible {
-		// If an anonymous range GET succeeded (206) and Tigris didn't set an explicit per-object
-		// ACL, the object inherits public access from the bucket — mirror the whole-object path
-		// and record public-read so later anonymous reads can be served from the block-mode
-		// entry. Without this the entry is stored non-public and every anonymous read is turned
-		// away by the IsPublicRead() gate, defeating the cache for anonymous range traffic. The
-		// inference is sound: in transparent mode the forward carries the client's (absent) auth,
-		// so a 206 means Tigris served an anonymous read.
-		meta := s.buildBlockMeta(bucket, key, resp.Header, totalSize)
-		// Record public-read on the cached META only — NOT on resp.Header — so this synthetic ACL is
-		// never streamed back to the client (its 206 must reflect only what the origin returned;
-		// matches the whole-object range path). An anonymous 206 means Tigris served an anonymous
-		// read of a bucket-inherited public object, so later anonymous reads can be served from this
-		// block-mode entry instead of being turned away by the IsPublicRead() gate.
-		if hasNoAuthCredentials(r) && meta.ACL == "" {
-			meta.ACL = "public-read"
-		}
-		if touched := touchedBlocks(r.Header.Get("Range"), totalSize, meta.BlockSize); len(touched) > 0 {
-			// Only establish a block-mode entry when none exists (mirrors the whole-object
-			// path's GetMeta(!found) dedup). A fall-through after a failed block serve must not
-			// rewrite an existing entry's meta: if block_size changed since the entry was
-			// written, its cached blocks would be reinterpreted at the new boundaries (index
-			// collisions → wrong bytes). Existing entries are filled incrementally by the serve
-			// path under their own captured BlockSize instead.
-			defer func() {
-				if _, found, _ := s.cache.GetMeta(s.workers.ctx, bucket, key); !found {
-					s.triggerBlockModePopulate(bucket, key, accessKey, secretKey, meta, touched)
+		if publicEpochOK {
+			// If an anonymous range GET succeeded (206) and Tigris didn't set an explicit per-object
+			// ACL, the object inherits public access from the bucket — mirror the whole-object path
+			// and record public-read so later anonymous reads can be served from the block-mode
+			// entry. Without this the entry is stored non-public and every anonymous read is turned
+			// away by the IsPublicRead() gate, defeating the cache for anonymous range traffic. The
+			// inference is sound: in transparent mode the forward carries the client's (absent) auth,
+			// so a 206 means Tigris served an anonymous read.
+			meta := s.buildBlockMeta(bucket, key, resp.Header, totalSize)
+			// Record public-read on the cached META only — NOT on resp.Header — so this synthetic ACL is
+			// never streamed back to the client (its 206 must reflect only what the origin returned;
+			// matches the whole-object range path). An anonymous 206 means Tigris served an anonymous
+			// read of a bucket-inherited public object, so later anonymous reads can be served from this
+			// block-mode entry instead of being turned away by the IsPublicRead() gate.
+			if anonymous {
+				if meta.ACL == "" {
+					meta.ACL = "public-read"
 				}
-			}()
+				meta.PublicReadEpoch = publicEpoch
+			}
+			if touched := touchedBlocks(r.Header.Get("Range"), totalSize, meta.BlockSize); len(touched) > 0 {
+				// Only establish a block-mode entry when none exists (mirrors the whole-object
+				// path's GetMeta(!found) dedup). A fall-through after a failed block serve must not
+				// rewrite an existing entry's meta: if block_size changed since the entry was
+				// written, its cached blocks would be reinterpreted at the new boundaries (index
+				// collisions → wrong bytes). Existing entries are filled incrementally by the serve
+				// path under their own captured BlockSize instead.
+				defer func() {
+					if _, found, _ := s.cache.GetMeta(s.workers.ctx, bucket, key); !found {
+						s.triggerBlockModePopulate(bucket, key, accessKey, secretKey, meta, touched)
+					}
+				}()
+			}
 		}
 	} else if cacheable {
 		defer func() {

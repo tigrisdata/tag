@@ -220,6 +220,7 @@ func (s *Service) setupCacheListener(
 	slotHeld bool,
 	weight int64,
 	expected uint64, // decision-time token; the meta commit's CAS precondition
+	publicEpoch uint64, // decision-time bucket public-read revocation epoch
 ) (*io.PipeWriter, chan error) {
 	// Bound concurrent cache-populate operations. When the limit is saturated,
 	// skip caching entirely: the object is still served/forwarded from upstream,
@@ -277,6 +278,7 @@ func (s *Service) setupCacheListener(
 
 		// Build metadata from response headers
 		meta := cache.MetaFromHTTPHeaders(bucket, key, statusCode, headers)
+		meta.PublicReadEpoch = publicEpoch
 		// Check if still cacheable based on metadata
 		if !meta.IsCacheable(s.config.Cache.SizeThreshold) {
 			pipeWriter.CloseWithError(nil)
@@ -527,6 +529,13 @@ func (s *Service) fetchFullObjectToCache(
 	// this fetch, so an invalidation landing anywhere in the round-trip bumps
 	// the fence past it and the meta commit loses atomically.
 
+	// Capture decision-time bucket public-read epoch before issuing an anonymous
+	// fetch so a revocation landing mid-fetch fences the resulting cached entry.
+	publicEpoch, publicEpochOK := s.capturePublicReadEpoch(ctx, bucket, anonymous)
+	if !publicEpochOK {
+		return errCachePopulateDeclined
+	}
+
 	// Execute full object request (no Range header). An anonymous warm uses an
 	// unsigned request so upstream applies anonymous authorization — 200 only if the
 	// object is publicly readable — which is what lets us cache public-read safely.
@@ -583,6 +592,9 @@ func (s *Service) fetchFullObjectToCache(
 	// The cache writer owns the body read directly, so no broadcaster, listener
 	// channel, intermediate queue, pipe, or relay goroutine is needed on this path.
 	meta := cache.MetaFromHTTPHeaders(bucket, key, resp.StatusCode, resp.Header)
+	if anonymous {
+		meta.PublicReadEpoch = publicEpoch
+	}
 	if !meta.IsCacheable(s.config.Cache.SizeThreshold) {
 		// The former background relay continued consuming the response after its
 		// listener rejected the metadata. Drain it here too so a reusable upstream
