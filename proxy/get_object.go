@@ -146,6 +146,12 @@ func (s *Service) HandleGetObject(w http.ResponseWriter, r *http.Request) error 
 	// Anonymous requests can also read from cache if the object's ACL is public-read.
 	// Cache-Control: no-store bypasses cache entirely; no-cache/max-age=0 triggers revalidation.
 	isAnonymous := isAnonymousRequest(r, result, err)
+	if isAnonymous {
+		// Never carry TAG's privileged proxy credentials into any anonymous read path
+		// (revalidation, block fetches, or background cache warms). Upstream must
+		// always authorize anonymous requests unsigned.
+		accessKey, secretKey = "", ""
+	}
 
 	if (result == AuthValidated || isAnonymous) && !bypassCache && s.cache.IsEnabled() {
 		meta, found, cacheErr := s.cache.GetMeta(ctx, bucket, key)
@@ -386,7 +392,8 @@ func (s *Service) fetchAndBroadcast(
 	// fetchFullObjectToCache enforces the size threshold and skips the body download
 	// for oversized objects, so a canceled oversized request costs at most one
 	// deduplicated header round-trip, never a wasted body transfer.
-	if ctx.Err() != nil && s.cache.IsEnabled() && accessKey != "" && secretKey != "" {
+	canWarm := (hasNoAuthCredentials(r) && accessKey == "" && secretKey == "") || (accessKey != "" && secretKey != "")
+	if ctx.Err() != nil && s.cache.IsEnabled() && canWarm {
 		<-broadcaster.Done() // the fetch goroutine above records the upstream outcome
 		if upErr := broadcaster.Error(); upErr == nil ||
 			errors.Is(upErr, context.Canceled) || errors.Is(upErr, context.DeadlineExceeded) {
@@ -863,11 +870,12 @@ func (s *Service) handleRangeWithBackgroundCache(
 	// - Total size is known and within cache threshold
 	// - Cache is enabled
 	// - We have valid credentials for the background fetch
+	canWarm := (hasNoAuthCredentials(r) && accessKey == "" && secretKey == "") || (accessKey != "" && secretKey != "")
 	cacheable := resp.StatusCode == http.StatusPartialContent &&
 		totalSize > 0 &&
 		totalSize <= s.config.Cache.SizeThreshold &&
 		s.cache.IsEnabled() &&
-		accessKey != "" && secretKey != ""
+		canWarm
 
 	// Trigger the background full-object fetch via defer so it fires AFTER
 	// streaming completes regardless of the io.Copy outcome — success OR error.

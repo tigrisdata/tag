@@ -18,12 +18,13 @@ import (
 
 // revalidateAndServe sends a conditional GET to upstream and serves the result.
 // Supports both full-object and range requests. For range requests, the Range header
-// is included in the conditional GET so upstream returns 304 or 206.
+// is included in the conditional GET so upstream returns 304, 206, or 416.
 // On 304 Not Modified: answers matching client validators without a body, or
 // serves the cached body/range when its ETag is unchanged; otherwise it forwards
 // the original request before committing a response.
 // On 200/206 (changed): evaluates client validators against the new representation,
 // then streams its body as needed while preserving cache update/rewarm work.
+// On 416 (range request): relays upstream's 416 directly without invalidating cached metadata.
 // On error: serves stale data from cache as fallback, including client conditionals.
 func (s *Service) revalidateAndServe(
 	ctx context.Context,
@@ -35,6 +36,7 @@ func (s *Service) revalidateAndServe(
 ) error {
 	metrics.RecordRevalidationTriggered()
 
+	anonymous := accessKey == "" && secretKey == ""
 	rangeHeader := r.Header.Get("Range")
 
 	log.Debug().
@@ -42,6 +44,7 @@ func (s *Service) revalidateAndServe(
 		Str("key", key).
 		Str("etag", meta.ETag).
 		Str("range", rangeHeader).
+		Bool("anonymous", anonymous).
 		Msg("Revalidating cached object with upstream")
 
 	// Send conditional GET to upstream (includes Range header if present).
@@ -80,11 +83,29 @@ func (s *Service) revalidateAndServe(
 		return s.forwardAfterCacheMiss(ctx, w, r, bucket, key, meta.ETag, revalErr, start)
 	case http.StatusOK:
 		// Full-object response (no range or upstream ignored range)
-		return s.handleRevalidation200(ctx, w, r, bucket, key, meta.ETag, resp, start)
+		return s.handleRevalidation200(ctx, w, r, bucket, key, meta.ETag, anonymous, resp, start)
 	case http.StatusPartialContent:
 		// Range response — object changed, upstream returned only the requested range
 		return s.handleRevalidation206Range(ctx, w, r, bucket, key, accessKey, secretKey, meta.ETag, resp, start)
+	case http.StatusRequestedRangeNotSatisfiable:
+		if rangeHeader != "" {
+			// Upstream confirmed the requested range cannot be satisfied against
+			// the current object (for example, the object shrank after caching).
+			// Relay upstream's 416 directly instead of serving a stale 206 or 304
+			// from cached metadata, while keeping metadata intact so out-of-bounds
+			// ranges cannot evict valid entries.
+			return s.relayRevalidationGetResponse(w, resp, start)
+		}
+		fallthrough
 	default:
+		// For anonymous revalidation, an authoritative access/existence denial
+		// (401/403/404/410) must be returned directly: never serve stale
+		// public-read data on top of it. Transient errors (408, 429, 5xx) still
+		// fall through to the stale-cache fallback below.
+		if anonymous && isAnonymousRevalidationDenial(resp.StatusCode) {
+			s.invalidateStaleMeta(bucket, key, meta.ETag)
+			return s.relayRevalidationGetResponse(w, resp, start)
+		}
 		// Unexpected status (4xx, 5xx) — drain body for connection reuse, serve stale
 		io.Copy(io.Discard, resp.Body)
 		log.Warn().
@@ -100,6 +121,18 @@ func (s *Service) revalidateAndServe(
 		}
 		return s.forwardAfterCacheMiss(ctx, w, r, bucket, key, meta.ETag, staleErr, start)
 	}
+}
+
+// relayRevalidationGetResponse forwards an authoritative non-2xx upstream
+// revalidation response directly to the client with X-Cache: MISS.
+func (s *Service) relayRevalidationGetResponse(w http.ResponseWriter, resp *http.Response, start time.Time) error {
+	copyHeaders(w.Header(), resp.Header)
+	writeCacheStatus(w, XCacheMiss)
+	w.WriteHeader(resp.StatusCode)
+	n, copyErr := io.Copy(w, resp.Body)
+	metrics.BytesTransferred.WithLabelValues("out").Add(float64(n))
+	metrics.RecordRequestResult("GetObject", metrics.SourceUpstream, copyErr, time.Since(start).Seconds())
+	return copyErr
 }
 
 // forwardAfterCacheMiss fetches the original request when a revalidation or
@@ -304,6 +337,7 @@ func (s *Service) handleRevalidation200(
 	w http.ResponseWriter,
 	r *http.Request,
 	bucket, key, staleETag string,
+	anonymous bool,
 	resp *http.Response,
 	start time.Time,
 ) error {
@@ -312,6 +346,12 @@ func (s *Service) handleRevalidation200(
 
 	// Build new metadata from upstream response
 	newMeta := cache.MetaFromHTTPHeaders(bucket, key, resp.StatusCode, resp.Header)
+	if anonymous && newMeta.ACL == "" {
+		// Upstream served 200 to an unsigned request, confirming the new version is
+		// publicly readable (e.g., via bucket-level public access without X-Amz-Acl).
+		// Record public-read on cached metadata only — never mutate resp.Header.
+		newMeta.ACL = "public-read"
+	}
 
 	// Check if the new object should be cached
 	shouldCache := newMeta.IsCacheable(s.config.Cache.SizeThreshold) &&
@@ -746,17 +786,18 @@ func (s *Service) handleRevalidation206Range(
 	metrics.RecordRequestResult("GetObject", metrics.SourceUpstream, requestErr, time.Since(start).Seconds())
 
 	// Trigger background full-object fetch to repopulate cache
+	anonymous := accessKey == "" && secretKey == ""
 	if totalSize > 0 &&
 		totalSize <= s.config.Cache.SizeThreshold &&
 		s.cache.IsEnabled() &&
-		accessKey != "" && secretKey != "" {
+		(anonymous || (accessKey != "" && secretKey != "")) {
 		// Revalidation re-warm is a read-triggered populate. Its precondition
 		// comes from the same picker as the 200 path: the guarded delete above
 		// is best-effort, and if it failed the fetch must overwrite exactly
 		// the surviving known-stale row rather than being refused by
 		// put-if-absent.
 		if rewarmTok, tokenOK := s.revalidationExpectedVersion(bucket, key, staleETag); tokenOK {
-			s.triggerBackgroundCacheFetch(bucket, key, accessKey, secretKey, hasNoAuthCredentials(r), priorityReadMiss, rewarmTok)
+			s.triggerBackgroundCacheFetch(bucket, key, accessKey, secretKey, anonymous, priorityReadMiss, rewarmTok)
 		}
 	}
 
@@ -803,7 +844,8 @@ func (s *Service) revalidateAndServeHead(
 ) error {
 	metrics.RecordRevalidationTriggered()
 
-	log.Debug().Str("bucket", bucket).Str("key", key).Msg("Revalidating cached HEAD with upstream (conditional HEAD)")
+	anonymous := accessKey == "" && secretKey == ""
+	log.Debug().Str("bucket", bucket).Str("key", key).Bool("anonymous", anonymous).Msg("Revalidating cached HEAD with upstream (conditional HEAD)")
 
 	resp, err := s.forwarder.DoConditionalHeadRequest(ctx, bucket, key, accessKey, secretKey, meta.ETag, meta.LastModified)
 
@@ -821,6 +863,20 @@ func (s *Service) revalidateAndServeHead(
 		w.WriteHeader(resp.StatusCode)
 		// The response headers came from upstream's 200 — this is an upstream
 		// answer, unlike the 304 path below that serves the cached metadata.
+		metrics.RecordRequest("HeadObject", "success", metrics.SourceUpstream, time.Since(start).Seconds())
+		return nil
+	}
+
+	// For anonymous HEAD revalidation, an authoritative access/existence denial
+	// (401/403/404/410) must be returned directly: never serve stale cached headers.
+	// Transient errors (408, 429, 5xx) still fall through to serve stale below.
+	if err == nil && anonymous && isAnonymousRevalidationDenial(resp.StatusCode) {
+		defer resp.Body.Close()
+		s.invalidateStaleMeta(bucket, key, meta.ETag)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		copyHeaders(w.Header(), resp.Header)
+		writeCacheStatus(w, XCacheMiss)
+		w.WriteHeader(resp.StatusCode)
 		metrics.RecordRequest("HeadObject", "success", metrics.SourceUpstream, time.Since(start).Seconds())
 		return nil
 	}
@@ -852,6 +908,18 @@ func (s *Service) revalidateAndServeHead(
 	}
 	serveMetaHit(w, meta, "HeadObject", start)
 	return nil
+}
+
+// isAnonymousRevalidationDenial reports whether an upstream status on an
+// unsigned request is an authoritative access or existence denial rather than a
+// transient failure (such as 408, 429, or 5xx) that can safely serve stale.
+func isAnonymousRevalidationDenial(statusCode int) bool {
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return true
+	default:
+		return false
+	}
 }
 
 // shouldForceRevalidate checks if the client is requesting cache revalidation.
